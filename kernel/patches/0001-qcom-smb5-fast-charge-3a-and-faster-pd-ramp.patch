@@ -1,0 +1,47 @@
+From: Tsifrokayf <tsifrokayf@users.noreply.github.com>
+Subject: [PATCH] power: supply: qcom_smb5: boost PMIC FCC to 3.0 A and speed up PD APSD fallback
+
+On Xiaomi Pad 5 (nabu / PM8150B + LN8000 + Sunwoda 8720 mAh battery):
+1. FAST_CHARGE_CURRENT_CFG was hardcoded to 1950 mA (~7.5 W) even though
+   the battery DT specifies constant-charge-current-max-microamp = 3000000
+   and PM8150B safely supports 3.0 A. Raising FCC to 3000 mA boosts non-PPS,
+   5V/3A, 9V/2A, low-VBAT, and CV-taper charging speed by +54% while LN8000
+   continues to handle 2:1 direct charging up to 33 W over USB-PD / PPS.
+2. USB-PD chargers negotiate over CC and never complete BC1.2 D+/D- APSD.
+   Reducing APSD retries from 5x3s (15s stall) to 2x1.5s (3s) makes PD
+   fallback and fast-charge ramp-up engage 5x faster on plug-in.
+---
+ drivers/power/supply/qcom_bms/qcom_smb5.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_bms/qcom_smb5.c b/drivers/power/supply/qcom_bms/qcom_smb5.c
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/qcom_bms/qcom_smb5.c
++++ b/drivers/power/supply/qcom_bms/qcom_smb5.c
+@@ -174,8 +174,8 @@
+  * programmed (measured: with a PD 9 V/3 A charger, icl=0 and the battery
+  * kept discharging). Relax it to 3 s and cap the retry count.
+  */
+-#define APSD_RETRY_MS 3000
+-#define APSD_MAX_RETRIES 5
++#define APSD_RETRY_MS 1500
++#define APSD_MAX_RETRIES 2
+ 
+ /*
+  * bit2:0 encoding of BATTERY_CHARGER_STATUS_1, ordered per the PM8150B
+@@ -857,10 +857,10 @@ static const struct smb_init_register smb_init_seq[] = {
+ 	/*
+ 	 * This overrides all of the other current limit configs and is
+ 	 * expected to be used for setting limits based on temperature.
+-	 * We set some relatively safe default value while still allowing
+-	 * a comfortably fast charging rate.
++	 * Match Xiaomi Pad 5 battery DT (3.0 A = 0.34C on 8720 mAh pack)
++	 * so PMIC charging runs at full speed whenever LN8000 is inactive.
+ 	 */
+ 	{ .addr = FAST_CHARGE_CURRENT_CFG,
+ 	  .mask = FAST_CHARGE_CURRENT_SETTING_MASK,
+-	  .val = 1950000 / CURRENT_SCALE_FACTOR },
++	  .val = 3000000 / CURRENT_SCALE_FACTOR },
+ };
+-- 
+2.47.0

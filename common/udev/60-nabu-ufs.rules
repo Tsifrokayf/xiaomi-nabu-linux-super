@@ -1,0 +1,8 @@
+# Xiaomi Pad 5 (nabu) UFS 3.1 low-latency queue tuning (ported from NabuSuper HW Optimizer)
+ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="0", \
+  ATTR{queue/scheduler}="none", \
+  ATTR{queue/iostats}="0", \
+  ATTR{queue/add_random}="0", \
+  ATTR{queue/rq_affinity}="2", \
+  ATTR{queue/nr_requests}="256", \
+  ATTR{queue/read_ahead_kb}="256"

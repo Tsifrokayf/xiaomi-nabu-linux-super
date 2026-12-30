@@ -1,0 +1,51 @@
+# Maintainer: Tsifrokayf <https://github.com/Tsifrokayf/xiaomi-nabu-linux-super>
+# Hardware-verified Linux 7.4 NabuSuper Kernel for Xiaomi Pad 5 (nabu) on Arch Linux ARM
+pkgname=linux-nabu-super
+pkgver=7.4.0
+pkgrel=1
+pkgdesc="Linux 7.4 NabuSuper kernel for Xiaomi Pad 5 (nabu): 692MHz GPU OC + 8.37GB/s DDR, 33W PD/PPS, PMIC SDAM/RTC fix, Cortex-A76 debloat"
+arch=('aarch64')
+url="https://github.com/Tsifrokayf/xiaomi-nabu-linux-super"
+license=('GPL-2.0-only')
+makedepends=('bc' 'bison' 'cpio' 'flex' 'gcc' 'git' 'kmod' 'libelf' 'openssl' 'pahole' 'perl' 'python' 'tar' 'xz')
+depends=('coreutils' 'kmod' 'initramfs')
+provides=('LINUX-ABI_VERSION=7.4')
+source=(
+  "linux::git+https://github.com/Kumar-Jy/linux.git#branch=nabu/7.4.y"
+  "nabu-super::git+https://github.com/Tsifrokayf/xiaomi-nabu-linux-super.git#branch=main"
+)
+sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+  cd "$srcdir/linux"
+  for p in "$srcdir/nabu-super/kernel/patches/"*.patch; do
+    msg2 "Applying $(basename "$p")..."
+    git apply "$p"
+  done
+
+  make ARCH=arm64 nabu_defconfig
+  ./scripts/kconfig/merge_config.sh -m .config "$srcdir/nabu-super/kernel/nabu-super.config"
+  ./scripts/config --set-str CONFIG_LOCALVERSION "-nabu-super" --disable CONFIG_LOCALVERSION_AUTO
+  make ARCH=arm64 olddefconfig
+}
+
+build() {
+  cd "$srcdir/linux"
+  make ARCH=arm64 -j"$(nproc)" \
+    KCFLAGS="-mcpu=cortex-a76 -mtune=cortex-a76" \
+    Image.gz modules qcom/sm8150-xiaomi-nabu.dtb
+}
+
+package() {
+  cd "$srcdir/linux"
+  local krel
+  krel="$(make -s ARCH=arm64 kernelrelease)"
+
+  make ARCH=arm64 INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 modules_install
+  rm -f "$pkgdir/usr/lib/modules/$krel/build"
+
+  install -Dm644 arch/arm64/boot/Image.gz "$pkgdir/usr/lib/modules/$krel/vmlinuz"
+  install -Dm644 arch/arm64/boot/Image.gz "$pkgdir/boot/vmlinuz-$pkgname"
+  install -Dm644 arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dtb "$pkgdir/usr/lib/modules/$krel/dtb/qcom/sm8150-xiaomi-nabu.dtb"
+  install -Dm644 arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dtb "$pkgdir/boot/dtbs/$pkgname/qcom/sm8150-xiaomi-nabu.dtb"
+}

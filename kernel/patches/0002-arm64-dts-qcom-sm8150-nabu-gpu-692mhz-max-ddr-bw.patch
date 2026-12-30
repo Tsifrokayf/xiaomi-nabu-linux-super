@@ -1,0 +1,37 @@
+From: Tsifrokayf <tsifrokayf@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:30:00 +0000
+Subject: [PATCH 2/2] arm64: dts: qcom: sm8150-xiaomi-nabu: overclock Adreno 640 to 692 MHz and max DDR BW
+
+Stock sm8150.dtsi caps Adreno 640 (SM8150-AC / Snapdragon 860) at 675 MHz
+(RPMH_REGULATOR_LEVEL_NOM_L1 = 0x140) with only 6,220,000 kBps peak DDR
+interconnect bandwidth, leaving the hardware TURBO (0x180) gfx.lvl rail and
+top 2092 MHz LPDDR4X interconnect bandwidth (8,368,000 kBps) unused.
+
+Add the hardware-verified 692 MHz OPP at RPMH_REGULATOR_LEVEL_TURBO and raise
+GPU DDR peak bandwidth votes for 675 MHz and 692 MHz to 8,368,000 kBps.
+Verified rock-solid on Xiaomi Pad 5 (nabu) with Mesa 26.3.1 Turnip and
+zero GMU hangchecks.
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts	2026-12-30 10:26:02
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-nabu.dts	2026-12-30 10:26:02
+@@ -616,6 +616,19 @@
+ 		memory-region = <&gpu_mem>;
+ 		firmware-name = "qcom/sm8150/xiaomi/nabu/a640_zap.mbn";
+ 	};
++
++	opp-table {
++		opp-692000000 {
++			opp-hz = /bits/ 64 <692000000>;
++			opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
++			opp-peak-kBps = <8368000>;
++			opp-supported-hw = <0x2>;
++		};
++
++		opp-675000000 {
++			opp-peak-kBps = <8368000>;
++		};
++	};
+ };
+ 
+ &i2c0 {

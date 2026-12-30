@@ -1,0 +1,4 @@
+# Xiaomi Pad 5 (nabu) root and ESP compatibility symlinks
+ENV{ID_FS_LABEL}=="linux", SYMLINK+="disk/by-partlabel/linux"
+ENV{ID_FS_LABEL}=="armada", SYMLINK+="disk/by-partlabel/linux"
+ENV{ID_FS_LABEL}=="ESPNABU", SYMLINK+="disk/by-partlabel/esp"

@@ -1,0 +1,16 @@
+post_install() {
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service 2>/dev/null || true
+  udevadm control --reload-rules 2>/dev/null || true
+  echo "==> xiaomi-nabu-super installed! Reboot once for full effect, then run: nabu-status / nabu-charge-status"
+  echo "    Note: if stale uncompressed /usr/lib/firmware/qcom/a630_sqe.fw shadows a630_sqe.fw.xz, remove it & rebuild initramfs."
+}
+
+post_upgrade() {
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl try-restart nabu-ppsd.service nabu-isolator.service 2>/dev/null || true
+}
+
+pre_remove() {
+  systemctl disable --now nabu-ppsd.service nabu-isolator.service nabu-wifi-bt-fw.service nabu-wifi-shutdown.service 2>/dev/null || true
+}

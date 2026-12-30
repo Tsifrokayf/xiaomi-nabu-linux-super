@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""
+Extract Xiaomi Pad 5 (K82 / nabu) factory WCN3990 RF calibration (bd_k82g.bin)
+from the device's own modem_a partition and wrap it into ath10k board-2.bin.
+
+Upstream linux-firmware's board-2.bin.xz lacks Xiaomi Pad 5 (K82) calibration
+and falls back to generic Qualcomm MTP tables, causing weaker Wi-Fi reception.
+"""
+
+import lzma
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MODEM_DEVS = (Path("/dev/disk/by-partlabel/modem_a"), Path("/dev/disk/by-partlabel/modem_b"))
+FW_DIR = Path("/usr/lib/firmware/ath10k/WCN3990/hw1.0")
+OUT_BOARD = FW_DIR / "board-2.bin"
+STOCK_XZ = FW_DIR / "board-2.bin.xz"
+CANDIDATES = ("image/bd_k82g.bin", "image/bd_k82ug.bin", "image/bd_k82c.bin", "image/bdwlan.bin")
+
+BT_DEVS = (Path("/dev/disk/by-partlabel/bluetooth_a"), Path("/dev/disk/by-partlabel/bluetooth_b"))
+QCA_BT_DIR = Path("/usr/lib/firmware/qca")
+BT_FILES = (
+    ("image/crbtfw32.tlv", QCA_BT_DIR / "crbtfw32.tlv", 0x01, 65536),
+    ("image/crnv32.bin", QCA_BT_DIR / "crnv32.bin", 0x04, 2048),
+)
+
+
+def pad4(data: bytes) -> bytes:
+    rem = len(data) % 4
+    return data + (b"\x00" * (4 - rem) if rem else b"")
+
+
+def make_ie(ie_id: int, payload: bytes) -> bytes:
+    return struct.pack("<II", ie_id, len(payload)) + pad4(payload)
+
+
+def make_entry(name: str, data: bytes) -> bytes:
+    inner = make_ie(0, name.encode("ascii")) + make_ie(1, data)
+    return make_ie(0, inner)
+
+
+def install_bt_firmware() -> None:
+    """Extract Xiaomi Pad 5 (K82) factory WCN3990 Bluetooth firmware & RF/PTA NVM."""
+    bt_dev = next((d for d in BT_DEVS if d.exists()), None)
+    if bt_dev is None or not QCA_BT_DIR.is_dir():
+        return
+    if all(dst.is_file() and dst.stat().st_size >= min_sz for _, dst, _, min_sz in BT_FILES):
+        return
+
+    mnt = tempfile.mkdtemp(prefix="nabu-btfw-")
+    mounted = False
+    try:
+        subprocess.run(
+            ["/usr/bin/mount", "-o", "ro", str(bt_dev), mnt],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        mounted = True
+        for rel, dst, expected_type, min_sz in BT_FILES:
+            if dst.is_file() and dst.stat().st_size >= min_sz:
+                continue
+            src = Path(mnt) / rel
+            if not src.is_file():
+                continue
+            data = src.read_bytes()
+            if len(data) < min_sz or data[0] != expected_type:
+                continue
+            tlv_len = data[1] | (data[2] << 8) | (data[3] << 16)
+            if tlv_len + 4 != len(data):
+                continue
+            tmp = dst.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+            print(f"armada-nabu-wifi-bdf: installed {dst} ({len(data)}B) from bluetooth_a/{rel}", flush=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"armada-nabu-wifi-bdf: bt firmware skipped ({exc})", file=sys.stderr)
+    finally:
+        if mounted:
+            subprocess.run(["/usr/bin/umount", mnt], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            os.rmdir(mnt)
+        except OSError:
+            pass
+
+
+def main() -> int:
+    install_bt_firmware()
+    if OUT_BOARD.exists() and OUT_BOARD.stat().st_size > 26000:
+        return 0
+    modem_dev = next((d for d in MODEM_DEVS if d.exists()), None)
+    if modem_dev is None or not FW_DIR.is_dir():
+        return 0
+
+    magic = b"QCA-ATH10K-BOARD\x00\x00\x00\x00"
+    if STOCK_XZ.exists():
+        try:
+            with lzma.open(STOCK_XZ, "rb") as f:
+                hdr = f.read(20)
+                if len(hdr) == 20 and hdr.startswith(b"QCA-ATH10K-BOARD\x00"):
+                    magic = hdr
+        except OSError:
+            pass
+
+    mnt = tempfile.mkdtemp(prefix="nabu-modem-")
+    mounted = False
+    try:
+        subprocess.run(
+            ["/usr/bin/mount", "-o", "ro", str(modem_dev), mnt],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        mounted = True
+        bdf = None
+        chosen = ""
+        for rel in CANDIDATES:
+            p = Path(mnt) / rel
+            if p.is_file() and p.stat().st_size >= 16384:
+                bdf = p.read_bytes()
+                chosen = rel
+                break
+        if not bdf:
+            return 0
+
+        blob = (
+            magic
+            + make_entry("bus=snoc,qmi-board-id=ff,qmi-chip-id=320", bdf)
+            + make_entry("bus=snoc,qmi-board-id=ff", bdf)
+        )
+        tmp = OUT_BOARD.with_suffix(".tmp")
+        tmp.write_bytes(blob)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OUT_BOARD)
+        print(f"armada-nabu-wifi-bdf: installed {OUT_BOARD} ({len(blob)}B) from modem_a/{chosen}", flush=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"armada-nabu-wifi-bdf: skipped ({exc})", file=sys.stderr)
+    finally:
+        if mounted:
+            subprocess.run(["/usr/bin/umount", mnt], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            os.rmdir(mnt)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

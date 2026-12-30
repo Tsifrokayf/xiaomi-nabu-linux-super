@@ -1,0 +1,26 @@
+# Maintainer: Tsifrokayf <https://github.com/Tsifrokayf/xiaomi-nabu-linux-super>
+# Arch Linux ARM userspace hardware & NabuSuper optimization package for Xiaomi Pad 5 (nabu)
+pkgname=xiaomi-nabu-super
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Xiaomi Pad 5 (nabu) hardware daemons & NabuSuper optimizations (33W PPS, Wi-Fi/BT factory FW, SM8150 isolator, Turnip/Iris, QDSP6 audio, BT low-lat)"
+arch=('aarch64')
+url="https://github.com/Tsifrokayf/xiaomi-nabu-linux-super"
+license=('MIT')
+depends=('python' 'systemd' 'bluez' 'udev')
+optdepends=(
+  'linux-nabu-super: patched Linux 7.4 NabuSuper kernel (692MHz GPU OC, 3A FCC, PMIC SDAM/RTC fix)'
+  'pipewire: QDSP6 480-frame Hi-Res audio'
+  'wireplumber: Bluetooth LDAC HQ / LC3 / SBC-XQ'
+  'zram-generator: 6 GB ZSTD ZRAM swap'
+)
+backup=('etc/nabu-super/device.env')
+install=xiaomi-nabu-super.install
+source=("$pkgname-$pkgver::git+https://github.com/Tsifrokayf/xiaomi-nabu-linux-super.git#branch=main")
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  ./common/install-generic.sh --destdir "$pkgdir"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

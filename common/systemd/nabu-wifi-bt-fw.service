@@ -1,0 +1,13 @@
+[Unit]
+Description=Xiaomi Pad 5 (nabu) Factory Wi-Fi BDF (+12 dBm) & 2024 Bluetooth Firmware Extractor
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=NetworkManager.service bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nabu-super/nabu-wifi-bt-fw
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

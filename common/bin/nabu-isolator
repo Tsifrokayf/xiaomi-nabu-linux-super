@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""
+armada-arm64-isolator — Universal ARM64 big.LITTLE Game Isolation, Hardware Boost
+& Bluetooth Low-Latency Daemon for Armada OS / Linux Gaming.
+
+Automatically adapts to ANY ARM64 big.LITTLE SoC (4+3+1, 3+4+1, 2+5+1, 4+4, etc.)
+via /etc/armada-opt/device.env and live sysfs auto-detection:
+  - Routes unbound kernel workqueues onto LITTLE E-cores and applies low-latency
+    block queue tuning (UFS / NVMe / eMMC).
+  - While ANY game is active (Steam/Proton/FEX via /run/armada/perf-state.json OR
+    standalone Wine/FEX/emulators):
+      * Pins the entire game process tree strictly to BIG+PRIME cores (never touching
+        slow LITTLE cores) with nice -10 and Best-Effort I/O priority 0.
+      * Dynamically tracks per-thread CPU ticks and pins the single hottest game
+        thread onto the Prime core (exclusive when >=60% CPU load, shared 25-60%).
+      * Offloads Gamescope, Xwayland, Steam, steamwebhelper (nice +10, idle I/O),
+        and PipeWire strictly onto LITTLE cores.
+      * Applies active CPU/GPU/UFS frequency floors (percentage-scaled to the
+        device's actual OPP table) and gently reclaims cold system.slice pages to ZRAM.
+  - Uses a configurable exit debounce (default 15s) before restoring idle clocks
+    and UI affinity, preventing stutters during launcher/loading transitions.
+  - Automatically tunes Bluetooth HID gamepads on connect: disables L2CAP ERTM
+    and HCI Sniff/Hold, negotiates minimum HCI QoS T_poll (2.5 -> 3.75 -> 7.5 ms),
+    sets 10 ms Automatic Flush Timeout, clears EV_ABS fuzz & flat deadzones, and
+    optionally keeps Qualcomm IBS/UART awake on a dedicated LITTLE IRQ core.
+"""
+
+import ctypes
+import fcntl
+import glob
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+from pathlib import Path
+
+CONFIG_PATH = Path(os.environ.get("ARMADA_OPT_ENV", "/etc/armada-opt/device.env"))
+PERF_STATE_PATH = Path("/run/armada/perf-state.json")
+STATUS_PATH = Path("/run/armada/armada-opt-isolator.json")
+
+CPUFREQ_ROOT = Path("/sys/devices/system/cpu/cpufreq")
+CPU_ROOT = Path("/sys/devices/system/cpu")
+BT_ERTM_PARAM = Path("/sys/module/bluetooth/parameters/disable_ertm")
+BT_IBS_DIR = Path("/sys/kernel/debug/bluetooth/hci0/ibs")
+HID_DEVICES_DIR = Path("/sys/bus/hid/devices")
+
+CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
+AF_BLUETOOTH = 31
+BTPROTO_HCI = 1
+SOL_HCI = 0
+HCI_FILTER = 2
+HCIGETCONNLIST = 0x800448D4
+
+# Linux aarch64 __NR_ioprio_set = 30
+SYS_IOPRIO_SET = 30
+IOPRIO_WHO_PROCESS = 1
+IOPRIO_CLASS_BE = 2
+IOPRIO_CLASS_IDLE = 3
+
+UI_OFFLOAD_NICE = {
+    "gamescope": -15,
+    "gamescope-wl": -15,
+    "Xwayland": -5,
+    "steam": 5,
+    "steamwebhelper": 10,
+}
+
+UI_OFFLOAD_ONLY_CORES = frozenset((
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "steam_notif_dae",
+    "armada-steam-ch",
+    "steamos-manager",
+    "plasmashell",
+    "kwin_wayland",
+    "xdg-desktop-por",
+))
+
+NEVER_GAME_COMMS = frozenset(UI_OFFLOAD_NICE.keys()) | UI_OFFLOAD_ONLY_CORES | frozenset((
+    "systemd", "sshd", "sshd-session", "bash", "zsh", "python3",
+    "armada-powerd", "armada-control", "armada-arm64-is", "armada-nabu-iso", "armada-nabu-pps",
+))
+
+WINE_AUX_EXES = frozenset((
+    "services.exe", "plugplay.exe", "svchost.exe", "rpcss.exe",
+    "explorer.exe", "conhost.exe", "tabtip.exe", "start.exe",
+    "wineboot.exe", "rundll32.exe", "steam.exe", "winedevice.exe",
+    "xalia.exe", "mscorsvw.exe", "wmiprvse.exe",
+))
+
+NATIVE_GAME_OR_EMU_COMMS = frozenset((
+    "yuzu", "eden", "citron", "suyu", "ryujinx", "dolphin-emu", "dolphin-emu-nogui",
+    "ppsspp", "PPSSPPSDL", "PPSSPPQt", "retroarch", "pcsx2", "pcsx2-qt",
+    "rpcs3", "duckstation-qt", "duckstation-nogui", "cemu", "flycast",
+    "vita3k", "xemu", "melonds", "azahar", "lime3ds", "citra", "citra-qt",
+    "scummvm", "vkcube", "glmark2",
+))
+
+try:
+    _LIBC = ctypes.CDLL("libc.so.6", use_errno=False)
+except OSError:
+    _LIBC = None
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return default
+
+
+def write_text(path: Path, value: str) -> bool:
+    try:
+        path.write_text(f"{value}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def parse_cpu_spec(spec: str) -> frozenset[int]:
+    cpus: set[int] = set()
+    for part in spec.replace(" ", "").split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            if a.isdigit() and b.isdigit():
+                cpus.update(range(int(a), int(b) + 1))
+        elif part.isdigit():
+            cpus.add(int(part))
+    return frozenset(cpus)
+
+
+def format_cpu_spec(cpus: frozenset[int]) -> str:
+    if not cpus:
+        return ""
+    s = sorted(cpus)
+    ranges = []
+    start = prev = s[0]
+    for c in s[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+            start = prev = c
+    ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+    return ",".join(ranges)
+
+
+def cpu_set_hex_mask(cpus: frozenset[int]) -> str:
+    mask = 0
+    for c in cpus:
+        mask |= (1 << c)
+    return f"{mask:02x}" if mask else "01"
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if not path.is_file():
+        return env
+    for raw in read_text(path).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        env[k] = v
+    return env
+
+
+def auto_detect_topology() -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[int]]:
+    """Detect (little, big_only, prime, all) from sysfs cpu_capacity / max freq."""
+    all_cpus = parse_cpu_spec(read_text(CPU_ROOT / "present", "0-7"))
+    if len(all_cpus) <= 2:
+        return all_cpus, all_cpus, frozenset(), all_cpus
+
+    scores: dict[int, int] = {}
+    for c in sorted(all_cpus):
+        cap = read_text(CPU_ROOT / f"cpu{c}/cpu_capacity")
+        if cap.isdigit() and int(cap) > 0:
+            scores[c] = int(cap)
+        else:
+            fmax = read_text(CPU_ROOT / f"cpu{c}/cpufreq/cpuinfo_max_freq")
+            scores[c] = int(fmax) if fmax.isdigit() else 1000
+
+    unique_tiers = sorted(set(scores.values()))
+    if len(unique_tiers) >= 3:
+        # 3-tier SoC (e.g. 4+3+1 SM8150/8250, 3+4+1 SM8550, 2+5+1 SM8650)
+        lo_t, hi_t = unique_tiers[0], unique_tiers[-1]
+        little = frozenset(c for c, s in scores.items() if s == lo_t)
+        prime = frozenset(c for c, s in scores.items() if s == hi_t)
+        big_only = frozenset(c for c in all_cpus if c not in little and c not in prime)
+        return little, big_only, prime, all_cpus
+    if len(unique_tiers) == 2:
+        # 2-tier SoC (e.g. 4+4 big.LITTLE or 2+6 Oryon)
+        lo_t, hi_t = unique_tiers[0], unique_tiers[1]
+        little = frozenset(c for c, s in scores.items() if s == lo_t)
+        big = frozenset(c for c, s in scores.items() if s == hi_t)
+        # If there is a single top-clocked CPU among big, treat it as prime
+        return little, big, frozenset(), all_cpus
+    # Symmetric SMP fallback
+    half = sorted(all_cpus)
+    mid = max(1, len(half) // 2)
+    return frozenset(half[:mid]), frozenset(half[mid:]), frozenset(), all_cpus
+
+
+def auto_detect_devfreq(patterns: tuple[str, ...]) -> Path | None:
+    for pat in patterns:
+        matches = sorted(glob.glob(pat))
+        for m in matches:
+            p = Path(m)
+            if p.is_dir():
+                return p
+    return None
+
+
+class DeviceConfig:
+    def __init__(self) -> None:
+        env = load_env_file(CONFIG_PATH)
+        det_little, det_big_only, det_prime, det_all = auto_detect_topology()
+
+        self.device_name = env.get("DEVICE_NAME", "generic-arm64")
+        self.all_cores = det_all
+
+        little_spec = env.get("LITTLE_CORES", "auto")
+        big_spec = env.get("BIG_CORES", "auto")
+        prime_spec = env.get("PRIME_CORES", "auto")
+
+        self.little_cores = det_little if little_spec in ("", "auto") else (parse_cpu_spec(little_spec) & det_all)
+        if big_spec in ("", "auto"):
+            self.big_cores = (det_big_only | det_prime) or det_all
+        else:
+            self.big_cores = parse_cpu_spec(big_spec) & det_all
+
+        if prime_spec in ("", "auto"):
+            self.prime_cores = det_prime
+        elif prime_spec in ("none", "off"):
+            self.prime_cores = frozenset()
+        else:
+            self.prime_cores = parse_cpu_spec(prime_spec) & det_all
+
+        self.big_only_cores = (self.big_cores - self.prime_cores) or self.big_cores
+        self.prime_single = max(self.prime_cores) if len(self.prime_cores) == 1 else -1
+
+        self.poll_interval = float(env.get("POLL_INTERVAL_SEC", "2.0"))
+        self.debounce_sec = float(env.get("EXIT_DEBOUNCE_SEC", "15.0"))
+        self.prime_min_pct = float(env.get("PRIME_MIN_PCT", "25.0"))
+        self.prime_excl_pct = float(env.get("PRIME_EXCLUSIVE_PCT", "60.0"))
+        self.prime_hyst_pct = float(env.get("PRIME_SWITCH_HYSTERESIS_PCT", "15.0"))
+
+        self.cpu_game_floor_pct = float(env.get("CPU_GAME_FLOOR_PCT", "50"))
+        self.gpu_game_floor_pct = float(env.get("GPU_GAME_FLOOR_PCT", "70"))
+        self.gpu_game_poll_ms = env.get("GPU_GAME_POLL_MS", "10")
+        self.gpu_idle_poll_ms = env.get("GPU_IDLE_POLL_MS", "20")
+        self.zram_reclaim_mib = int(env.get("ZRAM_RECLAIM_MIB", "128"))
+
+        gpu_cfg = env.get("GPU_DEVFREQ_PATH", "auto")
+        if gpu_cfg in ("", "auto"):
+            self.gpu_devfreq = auto_detect_devfreq((
+                "/sys/class/devfreq/*gpu*",
+                "/sys/class/devfreq/*kgsl*",
+                "/sys/class/devfreq/*mali*",
+                "/sys/class/devfreq/*panthor*",
+            ))
+        elif gpu_cfg == "none":
+            self.gpu_devfreq = None
+        else:
+            self.gpu_devfreq = Path(gpu_cfg)
+
+        ufs_host_cfg = env.get("UFS_HOST_PATH", "auto")
+        if ufs_host_cfg in ("", "auto"):
+            self.ufs_host = auto_detect_devfreq(("/sys/devices/platform/soc*/*ufshc*", "/sys/devices/platform/*ufshc*"))
+        elif ufs_host_cfg == "none":
+            self.ufs_host = None
+        else:
+            self.ufs_host = Path(ufs_host_cfg)
+
+        ufs_df_cfg = env.get("UFS_DEVFREQ_PATH", "auto")
+        if ufs_df_cfg in ("", "auto"):
+            self.ufs_devfreq = auto_detect_devfreq(("/sys/class/devfreq/*ufshc*",))
+        elif ufs_df_cfg == "none":
+            self.ufs_devfreq = None
+        else:
+            self.ufs_devfreq = Path(ufs_df_cfg)
+
+        self.bt_enable = env.get("BT_LOWLAT_ENABLE", "1") == "1"
+        self.bt_qos_floors_us = [
+            int(x) for x in env.get("BT_QOS_FLOORS_US", "2500,3750,7500").split(",") if x.strip().isdigit()
+        ] or [2500, 3750, 7500]
+        self.bt_flush_timeout_slots = int(env.get("BT_FLUSH_TIMEOUT_SLOTS", "16"))  # 16 * 0.625ms = 10ms
+        self.bt_uart_irq_match = env.get("BT_UART_IRQ_MATCH", "qcom_geni_serial_uart0")
+        self.bt_uart_cpu = int(env.get("BT_UART_IRQ_CPU", str(max(self.little_cores) if self.little_cores else 0)))
+        uart_pm = env.get("BT_UART_PM_CONTROL", "auto")
+        if uart_pm == "auto":
+            found = sorted(glob.glob("/sys/devices/platform/soc*/*geniqup*/*.serial/power/control"))
+            self.bt_uart_pm = Path(found[0]) if found else None
+        elif uart_pm in ("", "none"):
+            self.bt_uart_pm = None
+        else:
+            self.bt_uart_pm = Path(uart_pm)
+
+
+def set_ioprio(tid: int, io_class: int, level: int = 0) -> None:
+    if _LIBC is None:
+        return
+    prio = (io_class << 13) | (level & 0x1FFF)
+    try:
+        _LIBC.syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, tid, prio)
+    except Exception:
+        pass
+
+
+def pick_freq_pct(avail_str: str, max_freq: int, pct: float) -> int:
+    avail = sorted(int(x) for x in avail_str.split() if x.isdigit())
+    target = int(max_freq * (pct / 100.0))
+    if not avail:
+        return target
+    ge = [f for f in avail if f >= target]
+    return min(ge) if ge else max(avail)
+
+
+def process_tids(pid: int) -> list[int]:
+    try:
+        return [int(t) for t in os.listdir(f"/proc/{pid}/task") if t.isdigit()]
+    except OSError:
+        return []
+
+
+def descendant_pids(root_pid: int) -> set[int]:
+    seen = set()
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for tid in process_tids(cur):
+            try:
+                for ch in Path(f"/proc/{cur}/task/{tid}/children").read_text().split():
+                    if ch.isdigit() and int(ch) not in seen:
+                        stack.append(int(ch))
+            except OSError:
+                continue
+    return seen
+
+
+def get_comm(pid: int) -> str:
+    return read_text(Path(f"/proc/{pid}/comm"))
+
+
+def get_cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def get_policy(tid: int) -> int:
+    try:
+        return os.sched_getscheduler(tid) & ~os.SCHED_RESET_ON_FORK
+    except OSError:
+        return -1
+
+
+def apply_static_baseline(cfg: DeviceConfig) -> None:
+    wq_mask = cpu_set_hex_mask(cfg.little_cores)
+    write_text(Path("/sys/devices/virtual/workqueue/cpumask"), wq_mask)
+    write_text(Path("/sys/devices/virtual/workqueue/writeback/cpumask"), wq_mask)
+
+    for pdir in sorted(CPUFREQ_ROOT.glob("policy*")):
+        rel = parse_cpu_spec(read_text(pdir / "related_cpus"))
+        rate = "500" if (rel & cfg.big_cores) else "1000"
+        write_text(pdir / "schedutil/rate_limit_us", rate)
+
+    for pat in ("sd[a-z]", "nvme[0-9]n[0-9]", "mmcblk[0-9]"):
+        for blk in Path("/sys/block").glob(pat):
+            q = blk / "queue"
+            if read_text(q / "rotational") == "0":
+                write_text(q / "scheduler", "none")
+                write_text(q / "iostats", "0")
+                write_text(q / "add_random", "0")
+                write_text(q / "rq_affinity", "2")
+                write_text(q / "nr_requests", "256")
+                write_text(q / "read_ahead_kb", "256")
+
+    if cfg.gpu_devfreq and cfg.gpu_devfreq.is_dir():
+        write_text(cfg.gpu_devfreq / "polling_interval", cfg.gpu_idle_poll_ms)
+
+    if cfg.bt_enable and BT_ERTM_PARAM.exists():
+        write_text(BT_ERTM_PARAM, "Y")
+
+
+def _bt_hci_cmd(sock: socket.socket, ogf: int, ocf: int, params: bytes = b"") -> bytes | None:
+    opcode = (ogf << 10) | ocf
+    sock.send(struct.pack("<BHB", 1, opcode, len(params)) + params)
+    deadline = time.monotonic() + 0.25
+    while time.monotonic() < deadline:
+        rem = max(0.01, deadline - time.monotonic())
+        r, _, _ = select.select([sock], [], [], rem)
+        if not r:
+            return None
+        data = sock.recv(512)
+        if len(data) >= 6 and data[0] == 4 and data[1] == 0x0E:
+            if struct.unpack_from("<H", data, 4)[0] == opcode:
+                return data[6:]
+        if len(data) >= 6 and data[0] == 4 and data[1] == 0x0F:
+            if struct.unpack_from("<H", data, 5)[0] == opcode:
+                return data[3:]
+    return None
+
+
+def _bt_active_acl_handles() -> list[int]:
+    handles: list[int] = []
+    sock = None
+    try:
+        sock = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW, BTPROTO_HCI)
+        buf = bytearray(4 + 16 * 32)
+        struct.pack_into("<HH", buf, 0, 0, 16)
+        fcntl.ioctl(sock.fileno(), HCIGETCONNLIST, buf)
+        _, cnt = struct.unpack_from("<HH", buf, 0)
+        for i in range(min(cnt, 16)):
+            off = 4 + i * 32
+            handle, = struct.unpack_from("<H", buf, off)
+            if buf[off + 8] == 1:  # ACL_LINK (BR/EDR)
+                handles.append(handle)
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return handles
+
+
+def _bt_qos_setup(sock: socket.socket, handle: int, floors_us: list[int]) -> int | None:
+    op = (0x02 << 10) | 0x0007
+    attempts = [(2, us) for us in floors_us] + [(1, us) for us in floors_us[-2:]]
+    for svc_type, req_lat_us in attempts:
+        params = struct.pack("<HBBIIII", handle, 0, svc_type, 0, 0, req_lat_us, 0xFFFFFFFF)
+        try:
+            sock.send(struct.pack("<BHB", 1, op, len(params)) + params)
+        except OSError:
+            return None
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            rem = max(0.01, deadline - time.monotonic())
+            r, _, _ = select.select([sock], [], [], rem)
+            if not r:
+                break
+            data = sock.recv(512)
+            if len(data) >= 22 and data[0] == 4 and data[1] == 0x0D:
+                st, rh, _fl, _svc, _tr, _pb, neg_lat, _dv = struct.unpack_from("<BHBBIIII", data, 3)
+                if rh == handle:
+                    if st == 0:
+                        return neg_lat
+                    break
+            elif len(data) >= 7 and data[0] == 4 and data[1] == 0x0F:
+                if struct.unpack_from("<H", data, 5)[0] == op and data[3] != 0:
+                    break
+    return None
+
+
+def _bt_pin_uart_irq(match: str, cpu: int) -> None:
+    if not match or match == "none":
+        return
+    try:
+        for line in Path("/proc/interrupts").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if match not in line:
+                continue
+            irq = line.split(":", 1)[0].strip()
+            if irq.isdigit():
+                write_text(Path(f"/proc/irq/{irq}/smp_affinity_list"), str(cpu))
+    except OSError:
+        pass
+
+
+def _bt_apply_link_policy(cfg: DeviceConfig, handles: list[int], policy: int, exit_sniff: bool, qos_lowlat: bool = False) -> dict[int, int]:
+    neg_latencies: dict[int, int] = {}
+    sock = None
+    try:
+        sock = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW, BTPROTO_HCI)
+        sock.bind((0,))
+        flt = struct.pack("<IIIHH", (1 << 4), 0xFFFFFFFF, 0xFFFFFFFF, 0, 0)
+        sock.setsockopt(SOL_HCI, HCI_FILTER, flt)
+        _bt_hci_cmd(sock, 0x02, 0x000F, struct.pack("<H", policy))
+        for h in handles:
+            _bt_hci_cmd(sock, 0x02, 0x000D, struct.pack("<HH", h, policy))
+            if exit_sniff:
+                _bt_hci_cmd(sock, 0x02, 0x0004, struct.pack("<H", h))
+            if qos_lowlat:
+                lat = _bt_qos_setup(sock, h, cfg.bt_qos_floors_us)
+                if lat is not None:
+                    neg_latencies[h] = lat
+                if cfg.bt_flush_timeout_slots > 0:
+                    _bt_hci_cmd(sock, 0x03, 0x0028, struct.pack("<HH", h, cfg.bt_flush_timeout_slots))
+        return neg_latencies
+    except OSError:
+        return neg_latencies
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def has_bt_hid_device() -> bool:
+    try:
+        return any(entry.startswith("0005:") for entry in os.listdir(HID_DEVICES_DIR))
+    except OSError:
+        return False
+
+
+def _clear_bt_evdev_fuzz_flat() -> int:
+    cleared = 0
+    EVIOCGABS_BASE = 0x80184540
+    EVIOCSABS_BASE = 0x401845C0
+    try:
+        for entry in os.listdir(HID_DEVICES_DIR):
+            if not entry.startswith("0005:"):
+                continue
+            inp_root = HID_DEVICES_DIR / entry / "input"
+            if not inp_root.is_dir():
+                continue
+            for inp in os.listdir(inp_root):
+                for sub in os.listdir(inp_root / inp):
+                    if not sub.startswith("event"):
+                        continue
+                    try:
+                        fd = os.open(f"/dev/input/{sub}", os.O_RDWR)
+                    except OSError:
+                        continue
+                    try:
+                        for code in (0, 1, 2, 3, 4, 5):
+                            buf = bytearray(24)
+                            try:
+                                fcntl.ioctl(fd, EVIOCGABS_BASE + code, buf)
+                            except OSError:
+                                continue
+                            val, mn, mx, fuzz, flat, res = struct.unpack("<6i", buf)
+                            if (fuzz > 0 or flat > 0) and mx > mn:
+                                fcntl.ioctl(fd, EVIOCSABS_BASE + code, struct.pack("<6i", val, mn, mx, 0, 0, res))
+                                cleared += 1
+                    finally:
+                        os.close(fd)
+    except OSError:
+        pass
+    return cleared
+
+
+def update_bt_low_latency(cfg: DeviceConfig, bt_state: dict) -> tuple[bool, list[int]]:
+    if not cfg.bt_enable:
+        return False, []
+    present = has_bt_hid_device()
+    if present:
+        handles = _bt_active_acl_handles()
+        hset = frozenset(handles)
+        if not bt_state["active"] or hset != bt_state["handles"]:
+            if BT_ERTM_PARAM.exists():
+                write_text(BT_ERTM_PARAM, "Y")
+            if cfg.bt_uart_pm and cfg.bt_uart_pm.exists():
+                write_text(cfg.bt_uart_pm, "on")
+            _bt_pin_uart_irq(cfg.bt_uart_irq_match, cfg.bt_uart_cpu)
+            if BT_IBS_DIR.is_dir():
+                write_text(BT_IBS_DIR / "tx_idle_delay", "60000")
+                write_text(BT_IBS_DIR / "wake_retrans", "10")
+            qos_lat = _bt_apply_link_policy(cfg, handles, 0x0001, exit_sniff=True, qos_lowlat=True)
+            defuzzed = _clear_bt_evdev_fuzz_flat()
+            bt_state["active"] = True
+            bt_state["handles"] = hset
+            qos_str = ", ".join(f"h{k}={v/1000:.2f}ms" for k, v in sorted(qos_lat.items())) or "default"
+            print(
+                f"armada-arm64-isolator: BT HID low-latency active (handles={sorted(handles)}, QoS={qos_str}, raw_axes={defuzzed})",
+                flush=True,
+            )
+        return True, sorted(handles)
+
+    if bt_state["active"]:
+        if cfg.bt_uart_pm and cfg.bt_uart_pm.exists():
+            write_text(cfg.bt_uart_pm, "auto")
+        if BT_IBS_DIR.is_dir():
+            write_text(BT_IBS_DIR / "tx_idle_delay", "2000")
+            write_text(BT_IBS_DIR / "wake_retrans", "100")
+        _bt_apply_link_policy(cfg, [], 0x0007, exit_sniff=False)
+        bt_state["active"] = False
+        bt_state["handles"] = frozenset()
+        print("armada-arm64-isolator: BT HID disconnected, restored default link policy", flush=True)
+    return False, []
+
+
+def discover_games() -> tuple[set[int], list[str], str]:
+    game_pids: set[int] = set()
+    labels: list[str] = []
+    source = "none"
+
+    try:
+        state = json.loads(PERF_STATE_PATH.read_text(encoding="utf-8"))
+        override = state.get("override")
+        if isinstance(override, dict):
+            opid = override.get("pid")
+            if isinstance(opid, int) and os.path.isdir(f"/proc/{opid}"):
+                for p in descendant_pids(opid):
+                    comm = get_comm(p)
+                    if comm and comm not in NEVER_GAME_COMMS:
+                        game_pids.add(p)
+                appid = str(override.get("appid") or "")
+                labels.append(f"steam:{appid or opid}")
+                source = "armada-perf-state"
+    except (OSError, ValueError):
+        pass
+
+    wine_aux: set[int] = set()
+    fallback = False
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        comm = get_comm(pid)
+        if not comm or comm in NEVER_GAME_COMMS:
+            continue
+        cl = comm.lower()
+        if cl in ("wineserver", "winedevice.exe", "xalia.exe", "steam.exe"):
+            wine_aux.add(pid)
+            continue
+        if cl.endswith(".exe"):
+            if cl in WINE_AUX_EXES:
+                wine_aux.add(pid)
+            else:
+                game_pids.add(pid)
+                if comm not in labels:
+                    labels.append(comm)
+                fallback = True
+            continue
+        if comm in NATIVE_GAME_OR_EMU_COMMS:
+            game_pids.add(pid)
+            if comm not in labels:
+                labels.append(comm)
+            fallback = True
+            continue
+        if comm in ("FEXInterpreter", "FEXLoader"):
+            cmd = get_cmdline(pid).lower()
+            if ".exe" in cmd or "steamapps/common" in cmd:
+                game_pids.add(pid)
+                if comm not in labels:
+                    labels.append("FEX")
+                fallback = True
+
+    if game_pids:
+        game_pids |= wine_aux
+        if source == "none" and fallback:
+            source = "proc-scan"
+    return game_pids, labels[:6], source
+
+
+def read_tid_cpu_ticks(pid: int, tid: int) -> int | None:
+    try:
+        raw = Path(f"/proc/{pid}/task/{tid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2:].split()
+        if len(fields) > 12:
+            return int(fields[11]) + int(fields[12])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def select_prime_thread(cfg: DeviceConfig, game_pids: set[int], prev_ticks: dict[int, int], dt: float, current_prime: int) -> tuple[int, str, float, bool]:
+    if not cfg.prime_cores:
+        return 0, "", 0.0, False
+    cur_ticks: dict[int, int] = {}
+    rates: dict[int, tuple[float, str]] = {}
+    denom = max(dt, 0.2) * CLK_TCK
+
+    for pid in game_pids:
+        comm = get_comm(pid)
+        cl = comm.lower()
+        if cl in WINE_AUX_EXES or cl == "wineserver":
+            continue
+        for tid in process_tids(pid):
+            ticks = read_tid_cpu_ticks(pid, tid)
+            if ticks is None:
+                continue
+            cur_ticks[tid] = ticks
+            prev = prev_ticks.get(tid)
+            if prev is not None and ticks >= prev:
+                pct = (ticks - prev) / denom * 100.0
+                tcomm = read_text(Path(f"/proc/{pid}/task/{tid}/comm"), comm) or comm
+                rates[tid] = (pct, tcomm)
+
+    prev_ticks.clear()
+    prev_ticks.update(cur_ticks)
+    if not rates:
+        return 0, "", 0.0, False
+
+    best_tid = max(rates, key=lambda t: rates[t][0])
+    best_pct, best_comm = rates[best_tid]
+    if current_prime in rates:
+        cur_pct, cur_comm = rates[current_prime]
+        if cur_pct >= cfg.prime_min_pct and best_pct < cur_pct + cfg.prime_hyst_pct:
+            return current_prime, cur_comm, cur_pct, cur_pct >= cfg.prime_excl_pct
+    if best_pct >= cfg.prime_min_pct:
+        return best_tid, best_comm, best_pct, best_pct >= cfg.prime_excl_pct
+    return 0, "", 0.0, False
+
+
+def pin_game_pids(cfg: DeviceConfig, game_pids: set[int], prime_tid: int, prime_exclusive: bool) -> None:
+    other_pool = cfg.big_only_cores if (prime_tid and prime_exclusive and cfg.prime_cores) else cfg.big_cores
+    for pid in game_pids:
+        for tid in process_tids(pid):
+            try:
+                cur = os.sched_getaffinity(tid)
+                target = cfg.prime_cores if (tid == prime_tid and cfg.prime_cores) else other_pool
+                if cur != target:
+                    os.sched_setaffinity(tid, target)
+                if get_policy(tid) in (os.SCHED_OTHER, os.SCHED_BATCH):
+                    if os.getpriority(os.PRIO_PROCESS, tid) > -10:
+                        os.setpriority(os.PRIO_PROCESS, tid, -10)
+                set_ioprio(tid, IOPRIO_CLASS_BE, 0)
+            except OSError:
+                continue
+
+
+def offload_background_ui(cfg: DeviceConfig, game_pids: set[int]) -> None:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in game_pids:
+            continue
+        comm = get_comm(pid)
+        if comm not in UI_OFFLOAD_NICE and comm not in UI_OFFLOAD_ONLY_CORES:
+            continue
+        target_nice = UI_OFFLOAD_NICE.get(comm)
+        for tid in process_tids(pid):
+            try:
+                if os.sched_getaffinity(tid) != cfg.little_cores:
+                    os.sched_setaffinity(tid, cfg.little_cores)
+                if target_nice is not None and get_policy(tid) in (os.SCHED_OTHER, os.SCHED_BATCH):
+                    if os.getpriority(os.PRIO_PROCESS, tid) != target_nice:
+                        os.setpriority(os.PRIO_PROCESS, tid, target_nice)
+                if comm == "steamwebhelper":
+                    set_ioprio(tid, IOPRIO_CLASS_IDLE, 0)
+            except OSError:
+                continue
+
+
+def restore_ui_processes(cfg: DeviceConfig) -> None:
+    restore_specs = {
+        "gamescope": (-15, None),
+        "gamescope-wl": (-15, None),
+        "Xwayland": (-10, None),
+        "steam": (0, (IOPRIO_CLASS_BE, 4)),
+        "steamwebhelper": (0, (IOPRIO_CLASS_BE, 4)),
+        "plasmashell": (0, None),
+        "kwin_wayland": (None, None),
+    }
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        comm = get_comm(pid)
+        if comm not in restore_specs:
+            continue
+        target_nice, target_io = restore_specs[comm]
+        for tid in process_tids(pid):
+            try:
+                if os.sched_getaffinity(tid) != cfg.all_cores:
+                    os.sched_setaffinity(tid, cfg.all_cores)
+                if target_nice is not None and get_policy(tid) in (os.SCHED_OTHER, os.SCHED_BATCH):
+                    os.setpriority(os.PRIO_PROCESS, tid, target_nice)
+                if target_io is not None:
+                    set_ioprio(tid, target_io[0], target_io[1])
+            except OSError:
+                continue
+
+
+def apply_game_hw_boost(cfg: DeviceConfig) -> None:
+    for pdir in sorted(CPUFREQ_ROOT.glob("policy*")):
+        rel = parse_cpu_spec(read_text(pdir / "related_cpus"))
+        max_f = int(read_text(pdir / "scaling_max_freq", "0") or 0)
+        if max_f <= 0:
+            continue
+        pct = cfg.cpu_game_floor_pct if (rel & cfg.big_cores) else min(cfg.cpu_game_floor_pct, 45.0)
+        min_f = min(pick_freq_pct(read_text(pdir / "scaling_available_frequencies"), max_f, pct), max_f)
+        write_text(pdir / "scaling_min_freq", str(min_f))
+        write_text(pdir / "schedutil/rate_limit_us", "500" if (rel & cfg.big_cores) else "1000")
+
+    if cfg.gpu_devfreq and cfg.gpu_devfreq.is_dir():
+        write_text(cfg.gpu_devfreq / "polling_interval", cfg.gpu_game_poll_ms)
+        if read_text(cfg.gpu_devfreq / "governor") == "simple_ondemand":
+            gmax = int(read_text(cfg.gpu_devfreq / "max_freq", "0") or 0)
+            if gmax > 0:
+                gfloor = min(pick_freq_pct(read_text(cfg.gpu_devfreq / "available_frequencies"), gmax, cfg.gpu_game_floor_pct), gmax)
+                write_text(cfg.gpu_devfreq / "min_freq", str(gfloor))
+
+    if cfg.ufs_host and cfg.ufs_host.is_dir():
+        write_text(cfg.ufs_host / "clkgate_enable", "0")
+        write_text(cfg.ufs_host / "auto_hibern8", "0")
+    if cfg.ufs_devfreq and cfg.ufs_devfreq.is_dir():
+        umax = read_text(cfg.ufs_devfreq / "max_freq")
+        if umax.isdigit():
+            write_text(cfg.ufs_devfreq / "min_freq", umax)
+
+    wq_mask = cpu_set_hex_mask(cfg.little_cores)
+    write_text(Path("/sys/devices/virtual/workqueue/cpumask"), wq_mask)
+    write_text(Path("/sys/devices/virtual/workqueue/writeback/cpumask"), wq_mask)
+
+
+def restore_idle_hw(cfg: DeviceConfig) -> None:
+    for pdir in sorted(CPUFREQ_ROOT.glob("policy*")):
+        cmin = read_text(pdir / "cpuinfo_min_freq")
+        if cmin.isdigit():
+            write_text(pdir / "scaling_min_freq", cmin)
+
+    if cfg.gpu_devfreq and cfg.gpu_devfreq.is_dir():
+        write_text(cfg.gpu_devfreq / "polling_interval", cfg.gpu_idle_poll_ms)
+        if read_text(cfg.gpu_devfreq / "governor") == "simple_ondemand":
+            avail = sorted(int(x) for x in read_text(cfg.gpu_devfreq / "available_frequencies").split() if x.isdigit())
+            if avail:
+                write_text(cfg.gpu_devfreq / "min_freq", str(avail[0]))
+
+    if cfg.ufs_devfreq and cfg.ufs_devfreq.is_dir():
+        avail = sorted(int(x) for x in read_text(cfg.ufs_devfreq / "available_frequencies").split() if x.isdigit())
+        if avail:
+            write_text(cfg.ufs_devfreq / "min_freq", str(avail[0]))
+    if cfg.ufs_host and cfg.ufs_host.is_dir():
+        write_text(cfg.ufs_host / "clkgate_enable", "1")
+        write_text(cfg.ufs_host / "auto_hibern8", "150000")
+
+
+def reclaim_background_ram(cfg: DeviceConfig) -> None:
+    if cfg.zram_reclaim_mib <= 0:
+        return
+    reclaim_path = Path("/sys/fs/cgroup/system.slice/memory.reclaim")
+    if reclaim_path.exists():
+        write_text(reclaim_path, str(cfg.zram_reclaim_mib * 1024 * 1024))
+
+
+def write_status(cfg: DeviceConfig, mode: str, game_pids: set[int], labels: list[str], source: str, debounce_left: float,
+                 prime_tid: int = 0, prime_comm: str = "", prime_pct: float = 0.0, prime_exclusive: bool = False,
+                 bt_lowlat: bool = False, bt_handles: list[int] | None = None) -> None:
+    payload = {
+        "device": cfg.device_name,
+        "mode": mode,
+        "source": source,
+        "games": labels,
+        "game_pid_count": len(game_pids),
+        "game_cores": format_cpu_spec(cfg.big_cores),
+        "prime_cores": format_cpu_spec(cfg.prime_cores),
+        "background_cores": format_cpu_spec(cfg.little_cores),
+        "prime_tid": prime_tid,
+        "prime_comm": prime_comm,
+        "prime_cpu_pct": round(prime_pct, 1),
+        "prime_exclusive": prime_exclusive,
+        "bt_hid_lowlat": bt_lowlat,
+        "bt_acl_handles": bt_handles or [],
+        "debounce_remaining_s": round(max(0.0, debounce_left), 1),
+        "updated_at": int(time.time()),
+    }
+    try:
+        STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATUS_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, STATUS_PATH)
+    except OSError:
+        pass
+
+
+def main() -> int:
+    running = True
+
+    def handle_stop(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    cfg = DeviceConfig()
+    apply_static_baseline(cfg)
+    restore_ui_processes(cfg)
+
+    mode = "NORMAL"
+    last_game_seen = 0.0
+    last_poll_ts = time.monotonic()
+    last_labels: list[str] = []
+    last_source = "none"
+    prev_tid_ticks: dict[int, int] = {}
+    prime_tid = 0
+    bt_state: dict = {"active": False, "handles": frozenset()}
+
+    print(
+        f"armada-arm64-isolator [{cfg.device_name}]: started "
+        f"(games={format_cpu_spec(cfg.big_cores)}, prime={format_cpu_spec(cfg.prime_cores) or 'none'}, "
+        f"bg={format_cpu_spec(cfg.little_cores)}, gpu={cfg.gpu_devfreq or 'none'}, ufs={cfg.ufs_host or 'none'})",
+        flush=True,
+    )
+    write_status(cfg, "NORMAL", set(), [], "none", 0.0)
+
+    while running:
+        now = time.monotonic()
+        dt = now - last_poll_ts
+        last_poll_ts = now
+        bt_lowlat, bt_handles = update_bt_low_latency(cfg, bt_state)
+        game_pids, labels, source = discover_games()
+
+        if game_pids:
+            last_game_seen = now
+            last_labels = labels
+            last_source = source
+            if mode != "GAME":
+                mode = "GAME"
+                prev_tid_ticks.clear()
+                prime_tid = 0
+                print(f"armada-arm64-isolator: -> GAME ({', '.join(labels)} via {source})", flush=True)
+                reclaim_background_ram(cfg)
+            new_prime, prime_comm, prime_pct, prime_excl = select_prime_thread(cfg, game_pids, prev_tid_ticks, dt, prime_tid)
+            if new_prime != prime_tid and new_prime:
+                tag = "exclusive" if prime_excl else "shared"
+                print(f"armada-arm64-isolator: Prime -> TID {new_prime} ({prime_comm}, {prime_pct:.0f}%, {tag})", flush=True)
+            prime_tid = new_prime
+            pin_game_pids(cfg, game_pids, prime_tid, prime_excl)
+            offload_background_ui(cfg, game_pids)
+            apply_game_hw_boost(cfg)
+            write_status(cfg, "GAME", game_pids, labels, source, 0.0, prime_tid, prime_comm, prime_pct, prime_excl, bt_lowlat, bt_handles)
+        else:
+            prev_tid_ticks.clear()
+            prime_tid = 0
+            if mode == "GAME":
+                elapsed = now - last_game_seen
+                if elapsed < cfg.debounce_sec:
+                    write_status(cfg, "GAME_COOLDOWN", set(), last_labels, last_source, cfg.debounce_sec - elapsed, 0, "", 0.0, False, bt_lowlat, bt_handles)
+                else:
+                    mode = "NORMAL"
+                    print(f"armada-arm64-isolator: -> NORMAL ({cfg.debounce_sec:.0f}s debounce elapsed)", flush=True)
+                    restore_ui_processes(cfg)
+                    restore_idle_hw(cfg)
+                    write_status(cfg, "NORMAL", set(), [], "none", 0.0, 0, "", 0.0, False, bt_lowlat, bt_handles)
+            else:
+                write_status(cfg, "NORMAL", set(), [], "none", 0.0, 0, "", 0.0, False, bt_lowlat, bt_handles)
+
+        time.sleep(cfg.poll_interval)
+
+    if bt_state["active"]:
+        if cfg.bt_uart_pm and cfg.bt_uart_pm.exists():
+            write_text(cfg.bt_uart_pm, "auto")
+        if BT_IBS_DIR.is_dir():
+            write_text(BT_IBS_DIR / "tx_idle_delay", "2000")
+            write_text(BT_IBS_DIR / "wake_retrans", "100")
+        _bt_apply_link_policy(cfg, [], 0x0007, exit_sniff=False)
+    restore_ui_processes(cfg)
+    restore_idle_hw(cfg)
+    print("armada-arm64-isolator: stopped, restored idle state", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

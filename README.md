@@ -1,0 +1,115 @@
+# `xiaomi-nabu-linux-super` — Поддержка железа и ядро Linux 7.4 NabuSuper для Xiaomi Pad 5 (`nabu`) под любой дистрибутив
+
+**[English](README_EN.md) | [Русский](README.md)**
+
+Дистрибутиво-независимый аппаратный стек, **проверенное на живом железе mainline-ядро Linux 7.4 (`nabu/7.4.y`) с 5 патчами** и нативные пакеты/модули для запуска **NixOS, Arch Linux ARM, Ubuntu, Debian, Fedora** (GNOME, KDE Plasma, Sway, Hyprland и др.) на **Xiaomi Pad 5 (`nabu`, Snapdragon 860 / SM8150-AC, Adreno 640)** — **без привязки к Armada OS или Steam**.
+
+> Нужен готовый SteamOS-подобный образ с Dual-Boot установщиком для Pad 5? → **[Tsifrokayf/armada-nabu](https://github.com/Tsifrokayf/armada-nabu)**  
+> Нужен универсальный набор оптимизаций для портирования на *другие* ARM64-устройства? → **[Tsifrokayf/armada-arm64-opt](https://github.com/Tsifrokayf/armada-arm64-opt)**
+
+---
+
+## Что входит в пакет (проверено холодной загрузкой на реальном Pad 5)
+
+### 1. Ядро Linux `7.4.y` NabuSuper (`kernel/`)
+- На базе [Kumar-Jy/linux](https://github.com/Kumar-Jy/linux) (`nabu/7.4.y`), сборка под Kryo 485 (`-mcpu=cortex-a76 -mtune=cortex-a76`), вырезан тяжёлый дебаг/трассировка (`FTRACE`, `SLUB_DEBUG`, `DYNAMIC_DEBUG`, `ATH10K_DEBUG`, `audit=0`), включены **TCP BBR + FQ**, `sched_ext` + BTF, ZRAM `zstd` + MGLRU, `FW_LOADER_COMPRESS_XZ`, полный набор геймпадов и USB-C gadget.
+- **5 аппаратно проверенных патчей (`kernel/patches/`):**
+  1. `0001-qcom-smb5-fast-charge-3a-and-faster-pd-ramp.patch` — PMIC FCC поднят с `1.95 А` до **`3.0 А`** (`+54%`), ускорен fallback USB-PD с `15 с` до **`3 с`**.
+  2. `0002-arm64-dts-qcom-sm8150-nabu-gpu-692mhz-max-ddr-bw.patch` — стабильный разгон Adreno 640 до **`692 МГц`** (`TURBO = 0x180`, `0` зависаний GPU) + ПСП DDR для GPU **`8.37 ГБ/с`** (`+35%`, 2092 МГц).
+  3. `0003-drm-msm-adreno-nabu-super-devfreq-boost.patch` — `AdrenoBoost` devfreq (`polling_ms=15 мс`, `upthreshold=35%`, `downdifferential=15%`, удержание частоты перед idle `50 мс` вместо `1 мс`).
+  4. `0004-arm64-dts-qcom-sm8150-nabu-gpu-thermal-90c.patch` — пассивный термопорог GPU выровнен до `90°C` (критический `110°C` не тронут).
+  5. `0005-nvmem-qcom-spmi-sdam-fix-nvmem-size-for-offset-base.patch` — **фикс апстримного бага Linux 7.4 (`-ERANGE` / `-34`)** в `qcom-spmi-sdam`: полностью восстанавливает аппаратные часы **`/dev/rtc0`** (`rtc-pm8xxx`) и сохранение калибровки АКБ в **`qcom-fg`**.
+
+### 2. Пользовательский аппаратный стек и оптимизации (`common/`)
+- **Быстрая зарядка до 33 Вт (`nabu-ppsd` + `nabu-charge-status`):** динамический контроллер USB-PD PPS (`2 × Vbat + 0.35 В`, помпа LN8000 2:1, термо- и CV-контроль).
+- **Wi-Fi `+12 дБм` / `23 dBm` TX и прошивка Bluetooth 2024 года (`nabu-wifi-bt-fw`):** при старте автоматически извлекает родную RF-калибровку `bd_k82g.bin` из `modem_a/b` и свежую прошивку `BTFM.CHE.3.2.1-00244` + `crnv32.bin` из `bluetooth_a/b`.
+- **Чистка устаревшего микрокода Adreno 640:** убирает старый несжатый `a630_sqe.fw` (`0x016ee190`), чтобы ядро грузило актуальный `a630_sqe.fw.xz` (`0x016ee207`) + `GMU v2.0.261` из `linux-firmware`.
+- **Изоляция ядер SM8150 (`nabu-isolator`):** тяжёлые приложения/игры на Big+Prime `4–7` с динамическим Prime-пиннингом (`CPU 7`), фон/ОС/IRQ/PipeWire на LITTLE `0–3`, 15-сек дебаунс, плюс утилита `nabu-status`.
+- **Bluetooth низкой задержки (`92 Гц / 10–11 мс`):** `disable_ertm=1`, ядерный `hidp`, `/dev/hidraw*` `uaccess`, BLE `7.5 мс`, `HCI Sniff` выкл., `HCI_QoS_Setup = 2.5 мс`, `FlushTO = 10 мс`, UART `power=on` + IRQ на `CPU 3`, `EV_ABS fuzz=0 & flat=0`.
+- **Звук, видео и графика:** PipeWire QDSP6 (`quantum=480` = `10 мс`, `0` xruns, `44.1–192 кГц`), WirePlumber **LDAC HQ / LC3 / SBC-XQ / AAC**, Qualcomm Iris VA-API (`/dev/video-dec0`, `LIBVA_DRIVER_NAME=msm`), фикс Adreno 640 Turnip `tu_override_uncached_as_cache_coherent=false` (`+5.4×` FPS в Proton/DXVK).
+- **Память, UFS 3.1 и датчики:** `ZRAM zstd` 6 ГБ (`~5.5×`), `THP=madvise`, `MGLRU min_ttl_ms=1000`, `TasksMax=infinity`, `scheduler=none` на UFS 3.1, матрица акселерометра, `hexagonrpcd-sdsp` SLPI drop-in, опциональный `nabu-wifi-shutdown.service`.
+
+---
+
+## Установка по дистрибутивам
+
+### NixOS (`flake.nix` + `nixos/`)
+Полноценный Flake с нашим патченным ядром Linux 7.4 и декларативными переключателями под каждую подсистему:
+```nix
+# flake.nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    xiaomi-nabu.url = "github:Tsifrokayf/xiaomi-nabu-linux-super";
+  };
+
+  outputs = { nixpkgs, xiaomi-nabu, ... }: {
+    nixosConfigurations.nabu = nixpkgs.lib.nixosSystem {
+      system = "aarch64-linux";
+      modules = [
+        xiaomi-nabu.nixosModules.xiaomi-nabu
+        ./configuration.nix
+      ];
+    };
+  };
+}
+```
+В `configuration.nix` при необходимости можно точечно включать/выключать опции:
+```nix
+hardware.xiaomi-nabu = {
+  kernel.gpuOverclock = true;          # 692 MHz GPU + 8.37 GB/s DDR (false = стоковые частоты)
+  kernel.fastCharge33W = true;         # 3.0 A PMIC FCC + демон 33W PPS
+  wifiBtFactoryFirmware.enable = true; # автоизвлечение Wi-Fi BDF и BT FW 2024
+  bluetoothLowLatency.enable = true;
+  cpuIsolator.enable = true;
+  audio.enable = true;                 # PipeWire QDSP6 480 + LDAC HQ
+  videoIris.enable = true;             # /dev/video-dec0 + LIBVA_DRIVER_NAME=msm
+  turnipFix.enable = true;
+  wifiShutdownWorkaround.enable = false; # включить, если подвисает тёплый reboot на ath10k_snoc
+};
+```
+
+### Arch Linux ARM (`packaging/arch/`)
+Два готовых `PKGBUILD` — отдельно пользовательский стек и отдельно ядро:
+```bash
+git clone https://github.com/Tsifrokayf/xiaomi-nabu-linux-super.git
+cd xiaomi-nabu-linux-super
+
+# 1. Аппаратные демоны и оптимизации:
+(cd packaging/arch/xiaomi-nabu-super && makepkg -si)
+
+# 2. (Опционально) Сборка и установка ядра Linux 7.4 NabuSuper + DTB:
+(cd packaging/arch/linux-nabu-super && makepkg -si)
+```
+
+### Ubuntu / Debian (`packaging/debian/`)
+Сборка нативного `.deb`-пакета:
+```bash
+git clone https://github.com/Tsifrokayf/xiaomi-nabu-linux-super.git
+cd xiaomi-nabu-linux-super
+./packaging/debian/build-deb.sh ./dist
+sudo apt install ./dist/xiaomi-nabu-super_1.0.0_arm64.deb
+```
+
+### Fedora Workstation / KDE / Sway (`packaging/rpm/`)
+Сборка нативного `.rpm`-пакета:
+```bash
+rpmbuild -bb packaging/rpm/xiaomi-nabu-super.spec
+# или прямая установка на любую systemd-систему:
+sudo ./common/install-generic.sh
+```
+
+### Сборка ядра Linux 7.4 NabuSuper на любом дистрибутиве
+```bash
+# На ARM64 нативно или кросс-компиляцией с x86_64:
+./kernel/build-kernel.sh ./build-kernel
+# Без разгона GPU (только фиксы SDAM/RTC, AdrenoBoost и 3A зарядки):
+ENABLE_GPU_OC=0 ./kernel/build-kernel.sh ./build-kernel
+```
+
+---
+
+## Лицензия и благодарности
+
+- Код модулей, скриптов и документации: **MIT** ([LICENSE](LICENSE)). Патчи ядра Linux: **GPL-2.0-only**.
+- Основано на mainline-дереве [Kumar-Jy/linux](https://github.com/Kumar-Jy/linux) (`nabu/7.4.y`).

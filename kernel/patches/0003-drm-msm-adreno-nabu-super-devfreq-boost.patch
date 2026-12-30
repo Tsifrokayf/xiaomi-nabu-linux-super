@@ -1,0 +1,43 @@
+From: Tsifrokayf <tsifrokayf@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:10:00 +0000
+Subject: [PATCH 3/3] drm/msm/adreno: NabuSuper responsive devfreq ramp and 50ms idle hold
+
+Port the Xiaomi Pad 5 NabuSuper AdrenoBoost and idle_timer tuning to mainline
+drm/msm GPU devfreq:
+- Drop polling_ms from 50 ms to 15 ms so Adreno 640 ramps within 1 frame.
+- Lower simple_ondemand upthreshold from 50% to 35% (downdifferential 15%)
+  for immediate boost to 692 MHz under DXVK/Turnip bursts without ping-pong.
+- Raise idle clamp delay from 1 ms to 50 ms so GPU clocks do not slam down
+  to 257 MHz in brief vblank/submission gaps between consecutive frames.
+---
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -115,7 +115,7 @@ static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+ 
+ static struct devfreq_dev_profile msm_devfreq_profile = {
+ 	.timer = DEVFREQ_TIMER_DELAYED,
+-	.polling_ms = 50,
++	.polling_ms = 15,
+ 	.target = msm_devfreq_target,
+ 	.get_dev_status = msm_devfreq_get_dev_status,
+ 	.get_cur_freq = msm_devfreq_get_cur_freq,
+@@ -144,8 +144,8 @@ void msm_devfreq_init(struct msm_gpu *gpu)
+ 	 * where due to stalling waiting for vblank we could get stuck
+ 	 * at (for ex) 30fps at 50% utilization.
+ 	 */
+-	priv->gpu_devfreq_config.upthreshold = 50;
+-	priv->gpu_devfreq_config.downdifferential = 10;
++	priv->gpu_devfreq_config.upthreshold = 35;
++	priv->gpu_devfreq_config.downdifferential = 15;
+ 
+ 	mutex_init(&df->lock);
+ 	df->suspended = true;
+@@ -371,6 +371,6 @@ void msm_devfreq_idle(struct msm_gpu *gpu)
+ 
+ 	df->idle_time = ktime_get();
+ 
+-	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(1),
++	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(50),
+ 			       HRTIMER_MODE_REL);
+ }

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "=== Xiaomi Pad 5 (nabu) Charging Telemetry ==="
+for psy in /sys/class/power_supply/*; do
+    [ -d "$psy" ] || continue
+    name=$(basename "$psy")
+    printf "\n[%s]\n" "$name"
+    for k in status online type usb_type capacity voltage_now current_now power_now input_current_limit temp charge_control_start_threshold charge_control_end_threshold; do
+        if [ -r "$psy/$k" ]; then
+            val=$(cat "$psy/$k" 2>/dev/null || true)
+            [ -n "$val" ] && printf "  %-30s = %s\n" "$k" "$val"
+        fi
+    done
+done
+
+if [ -r /sys/class/power_supply/qcom-battery/voltage_now ] && [ -r /sys/class/power_supply/qcom-battery/current_now ]; then
+    v=$(cat /sys/class/power_supply/qcom-battery/voltage_now)
+    i=$(cat /sys/class/power_supply/qcom-battery/current_now)
+    awk -v v="$v" -v i="$i" 'BEGIN { printf "\nBattery Power: %.2f W (%.3f V * %.3f A)\n", (v/1e6)*(i/1e6), v/1e6, i/1e6 }'
+fi

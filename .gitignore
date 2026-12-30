@@ -1,0 +1,12 @@
+build-kernel/
+dist/
+*.deb
+*.rpm
+*.pkg.tar.*
+*.o
+*.so
+__pycache__/
+*.pyc
+.DS_Store
+result
+result-*

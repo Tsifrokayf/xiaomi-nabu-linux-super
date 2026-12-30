@@ -1,0 +1,13 @@
+[Unit]
+Description=Xiaomi Pad 5 (nabu) Dynamic 33W USB-PD PPS Fast-Charge Controller
+After=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/nabu-super/nabu-ppsd
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

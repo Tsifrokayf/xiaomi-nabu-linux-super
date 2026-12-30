@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "=== armada-arm64-opt Live Status ==="
+if [ -f /etc/armada-opt/device.env ]; then
+    # shellcheck disable=SC1091
+    source /etc/armada-opt/device.env
+    echo "Device profile : ${DEVICE_NAME:-unknown} (LITTLE=${LITTLE_CORES:-auto} BIG=${BIG_CORES:-auto} PRIME=${PRIME_CORES:-auto})"
+fi
+
+echo ""
+echo "--- Isolator State ---"
+if [ -f /run/armada/armada-opt-isolator.json ]; then
+    cat /run/armada/armada-opt-isolator.json
+else
+    systemctl is-active armada-arm64-isolator.service 2>/dev/null || echo "armada-arm64-isolator not running"
+fi
+
+echo ""
+echo "--- CPU Clusters ---"
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$p" ] || continue
+    printf "  %-8s cpus=%-6s gov=%-14s cur=%4d MHz  min=%4d  max=%4d\n" \
+        "$(basename "$p")" \
+        "$(cat "$p/related_cpus" 2>/dev/null)" \
+        "$(cat "$p/scaling_governor" 2>/dev/null)" \
+        "$(( $(cat "$p/scaling_cur_freq" 2>/dev/null || echo 0) / 1000 ))" \
+        "$(( $(cat "$p/scaling_min_freq" 2>/dev/null || echo 0) / 1000 ))" \
+        "$(( $(cat "$p/scaling_max_freq" 2>/dev/null || echo 0) / 1000 ))"
+done
+
+echo ""
+echo "--- GPU Devfreq ---"
+for g in /sys/class/devfreq/*gpu* /sys/class/devfreq/*kgsl* /sys/class/devfreq/*mali* /sys/class/devfreq/*panthor*; do
+    [ -d "$g" ] || continue
+    printf "  %s: gov=%s cur=%d MHz min=%d max=%d poll=%sms\n" \
+        "$(basename "$g")" \
+        "$(cat "$g/governor" 2>/dev/null)" \
+        "$(( $(cat "$g/cur_freq" 2>/dev/null || echo 0) / 1000000 ))" \
+        "$(( $(cat "$g/min_freq" 2>/dev/null || echo 0) / 1000000 ))" \
+        "$(( $(cat "$g/max_freq" 2>/dev/null || echo 0) / 1000000 ))" \
+        "$(cat "$g/polling_interval" 2>/dev/null)"
+done
+
+echo ""
+echo "--- Memory / ZRAM / MM ---"
+free -h | sed 's/^/  /'
+if [ -r /sys/block/zram0/mm_stat ]; then
+    awk '{printf "  zram0: orig=%.0f MiB compr=%.0f MiB ratio=%.2fx\n", $1/1048576, $2/1048576, ($2>0 ? $1/$2 : 0)}' /sys/block/zram0/mm_stat
+fi
+printf "  THP=%s | defrag=%s | MGLRU_ttl=%sms\n" \
+    "$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo n/a)" \
+    "$(cat /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || echo n/a)" \
+    "$(cat /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || echo n/a)"
+
+echo ""
+echo "--- FEX / Vulkan Layer / Bluetooth ---"
+if [ -r /usr/share/fex-emu/Config.json ]; then
+    grep -E '"Multiblock"|"TSOEnabled"' /usr/share/fex-emu/Config.json | sed 's/^/  FEX: /'
+fi
+printf "  GS Vulkan layer : %s\n" "$([ -x /usr/lib64/libVkLayer_armada_gs_opt.so ] && echo installed || echo not_installed)"
+printf "  BT disable_ertm : %s\n" "$(cat /sys/module/bluetooth/parameters/disable_ertm 2>/dev/null || echo n/a)"
+printf "  TCP cong / qdisc: %s / %s\n" \
+    "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo n/a)" \
+    "$(sysctl -n net.core.default_qdisc 2>/dev/null || echo n/a)"

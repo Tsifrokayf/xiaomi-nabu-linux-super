@@ -1,0 +1,15 @@
+[Unit]
+Description=Xiaomi Pad 5 (nabu) SM8150 Big+Prime CPU Isolator, HW Boost & BT Low-Latency Daemon
+After=multi-user.target systemd-udev-settle.service bluetooth.service
+
+[Service]
+Type=simple
+Environment=ARMADA_OPT_ENV=/etc/nabu-super/device.env
+ExecStart=/usr/libexec/nabu-super/nabu-isolator
+Restart=always
+RestartSec=3
+Nice=-5
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

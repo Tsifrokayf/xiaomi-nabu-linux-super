@@ -1,0 +1,2 @@
+# Xiaomi Pad 5 (nabu): SSC accelerometer is mounted rotated 180 deg
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{ACCEL_MOUNT_MATRIX}="-1,0,0;0,-1,0;0,0,1"

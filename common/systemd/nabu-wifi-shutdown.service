@@ -1,0 +1,14 @@
+[Unit]
+Description=Unload Xiaomi Pad 5 ath10k_snoc Wi-Fi driver cleanly before warm reboot/shutdown (optional)
+DefaultDependencies=no
+RefuseManualStart=true
+ConditionPathExists=/sys/module/ath10k_snoc
+Before=shutdown.target umount.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/modprobe -r ath10k_snoc
+TimeoutStartSec=10s
+
+[Install]
+WantedBy=shutdown.target

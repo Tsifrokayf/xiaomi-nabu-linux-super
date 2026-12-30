@@ -1,0 +1,8 @@
+# Allow video group access to media controller and v4l-subdev nodes
+SUBSYSTEM=="media", GROUP="video", MODE="0660", TAG+="uaccess"
+KERNEL=="v4l-subdev*", GROUP="video", MODE="0660", TAG+="uaccess"
+KERNEL=="video*", GROUP="video", MODE="0660", TAG+="uaccess"
+
+# Expose Qualcomm Iris V4L2 stateful hardware decoder/encoder at standard Chromium/Steam paths
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-iris-decoder", SYMLINK+="video-dec0"
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-iris-encoder", SYMLINK+="video-enc0"

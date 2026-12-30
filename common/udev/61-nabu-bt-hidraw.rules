@@ -1,0 +1,4 @@
+# Xiaomi Pad 5 (nabu): Grant logged-in user direct raw HID access (/dev/hidraw*)
+# to Bluetooth gamepads (045e:02e0 Xbox / BSP-D11, etc.) so Steam Input can
+# read raw reports without evdev defuzz smoothing.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:*", TAG+="uaccess"
