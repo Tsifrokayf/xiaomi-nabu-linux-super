@@ -28,12 +28,12 @@ in
       gpuOverclock = mkOption {
         type = types.bool;
         default = true;
-        description = "Enable stable 692 MHz Adreno 640 OC + 8.37 GB/s (+35%) DDR bandwidth + 90C passive thermal trip.";
+        description = "Enable stable 692 MHz Adreno 640 OC + 8.37 GB/s (+35%) DDR bandwidth + 87C passive thermal trip (3C buffer below 90C hot).";
       };
       fastCharge33W = mkOption {
         type = types.bool;
         default = true;
-        description = "Enable 3.0 A PMIC FCC + 3s PD APSD patch and dynamic 33W LN8000 USB-PD PPS daemon (nabu-ppsd).";
+        description = "Enable 3.0 A PMIC FCC + 5s PD APSD patch and dynamic 33W LN8000 USB-PD PPS daemon (nabu-ppsd).";
       };
     };
 
@@ -147,6 +147,22 @@ in
       };
     };
 
+    # SLPI -> Virtual IIO Ambient Light Bridge (for Steam Game Mode Adaptive Brightness)
+    systemd.services.nabu-als-bridge = mkIf cfg.remoteproc.enable {
+      description = "Xiaomi Pad 5 (nabu) SLPI-to-IIO Ambient Light Bridge";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "iio-sensor-proxy.service" "dbus.service" ];
+      wants = [ "iio-sensor-proxy.service" ];
+      unitConfig.ConditionPathExists = "/sys/devices/platform/nabu-virtual-als";
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${toolsPkg}/libexec/nabu-super/nabu-als-bridge";
+        Restart = "on-failure";
+        RestartSec = 3;
+        Nice = 5;
+      };
+    };
+
     # Factory Wi-Fi BDF (+12 dBm) & 2024 Bluetooth firmware extractor
     systemd.services.nabu-wifi-bt-fw = mkIf cfg.wifiBtFactoryFirmware.enable {
       description = "Xiaomi Pad 5 (nabu) Factory Wi-Fi BDF & 2024 Bluetooth Firmware Extractor";
@@ -236,11 +252,13 @@ in
       "kernel.sched_autogroup_enabled" = 0;
       "net.core.default_qdisc" = "fq";
       "net.ipv4.tcp_congestion_control" = "bbr";
+      "net.ipv4.tcp_mtu_probing" = 1;
     };
     systemd.tmpfiles.rules = mkIf cfg.memoryAndStorage.enable [
       "w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise"
       "w /sys/kernel/mm/transparent_hugepage/defrag - - - - defer+madvise"
       "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000"
+      "w /sys/class/power_supply/qcom-battery/charge_control_start_threshold - - - - 0"
     ];
     zramSwap = mkIf cfg.memoryAndStorage.enable {
       enable = true; algorithm = "zstd"; memoryPercent = 100; priority = 100;
@@ -250,6 +268,10 @@ in
     services.udev.extraRules = ''
       SUBSYSTEM=="misc", KERNEL=="dma_heap*", GROUP="video", MODE="0660"
       SUBSYSTEM=="iio", KERNEL=="iio:device*", ENV{ID_IIO_ACCEL_MOUNT_MATRIX}="0, 1, 0; -1, 0, 0; 0, 0, 1"
+      ACTION=="add|change", SUBSYSTEM=="iio", KERNELS=="nabu-virtual-als", ENV{IIO_SENSOR_PROXY_TYPE}="", ENV{SYSTEMD_WANTS}=""
+      # Hide Xiaomi Pad 5 Pogo-Pin keyboard touchpad (3206:3ffc, if01) from SDL2/Steam/Wine
+      # so it cannot masquerade as a phantom DirectInput Joystick Id 0 (Gamescope/KWin use root seatd/logind).
+      ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="3206", ATTRS{id/product}=="3ffc", ENV{ID_INPUT_TOUCHPAD}=="1", GROUP="root", MODE="0600", TAG-="uaccess", ENV{ID_INPUT_JOYSTICK}=""
     ''
     + (optionalString cfg.videoIris.enable ''
       SUBSYSTEM=="video4linux", ATTR{name}=="qcom-iris-decoder", SYMLINK+="video-dec0"

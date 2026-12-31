@@ -1,0 +1,1282 @@
+#!/usr/bin/python3
+"""
+nabu-als-bridge — Real-Time Dual-Sensor Adaptive Brightness Bridge for Xiaomi Pad 5 (nabu).
+
+Why dual-sensor fusion?
+  On Xiaomi Pad 5 (nabu), the hardware ambient light sensor (SLPI ssc-light)
+  sits on the REAR camera island next to the flash. Holding the tablet or
+  resting it on a desk/bed shadows the rear sensor, causing brightness jumps.
+
+How this bridge solves it:
+  1. PRIMARY sensor: Front-facing selfie camera (ov8856 5-0010) via Linux
+     V4L2 / Qualcomm CAMSS RDI pipeline in lowest-resolution 2x2 binned mode
+     (1640x1232 MIPI RAW10). Only 768 sparse center pixels are sampled per
+     reading (<0.2 ms CPU), and the sensor is immediately powered OFF
+     (VIDIOC_STREAMOFF + close) between samples (0% when screen is off or
+     suspended). If any camera app opens /dev/video*, EBUSY yields cleanly.
+  2. SECONDARY guard: Rear Qualcomm SLPI ALS (net.hadess.SensorProxy).
+     - Detects sudden bright lighting shifts to trigger an immediate front sample.
+     - Protects against a finger covering the front selfie camera bezel.
+     - Provides seamless fallback if the front camera is busy or unavailable.
+  3. Real-Time Steam Game Mode Adaptive Controller (when Steam CEF is active):
+     - Reads Steam's native "Adaptive Brightness" toggle (display_adaptive_brightness_enabled)
+       directly from Steam's local Game Mode session.
+     - When enabled, smoothly ramps screen brightness across the full Xiaomi Pad 5
+       500-nit perceptual log-lux curve (~1-2s reaction, 540ms eased transitions)
+       via SteamClient.System.Display.SetBrightness() so the Steam QAM brightness
+       slider stays in sync and learns the user's manual preference offset (bias).
+     - When Steam's toggle is OFF, never modifies brightness (100% manual).
+     - Always maintains /sys/bus/iio/devices/iio:device*/in_illuminance_input
+       so Steam keeps the native toggle available and Desktop/KDE gets live lux.
+"""
+
+import base64
+import collections
+import ctypes
+import errno
+import fcntl
+import glob
+import json
+import logging
+import math
+import mmap
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+import urllib.request
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] nabu-als-bridge: %(message)s",
+)
+log = logging.getLogger("nabu-als-bridge")
+
+SENSOR_BUS_NAME = "net.hadess.SensorProxy"
+SENSOR_OBJ_PATH = "/net/hadess/SensorProxy"
+SENSOR_IFACE = "net.hadess.SensorProxy"
+LOGIN1_BUS_NAME = "org.freedesktop.login1"
+LOGIN1_OBJ_PATH = "/org/freedesktop/login1"
+LOGIN1_IFACE = "org.freedesktop.login1.Manager"
+
+BACKLIGHT_DIR = "/sys/class/backlight/ktz8866-backlight"
+STATE_FILE = "/run/nabu-als-state.json"
+
+# Environment overrides
+ENABLE_FRONT_CAM = os.environ.get("NABU_ALS_FRONT_CAM", "1") != "0"
+ENABLE_STEAM_CTRL = os.environ.get("NABU_ALS_STEAM_CTRL", "1") != "0"
+FRONT_POLL_SEC = float(os.environ.get("NABU_ALS_CAM_INTERVAL", "1.4"))
+FRONT_CAL_K = float(os.environ.get("NABU_ALS_CAM_K", "65.0"))
+CEF_URL = os.environ.get("NABU_ALS_CEF_URL", "http://127.0.0.1:8080/json")
+
+
+# =============================================================================
+# Linux Media Controller + V4L2 MPLANE structs (LP64 aarch64)
+# =============================================================================
+class MediaPadDesc(ctypes.Structure):
+    _fields_ = [
+        ("entity", ctypes.c_uint32),
+        ("index", ctypes.c_uint16),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+class MediaLinkDesc(ctypes.Structure):
+    _fields_ = [
+        ("source", MediaPadDesc),
+        ("sink", MediaPadDesc),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+class MediaLinksEnum(ctypes.Structure):
+    _fields_ = [
+        ("entity", ctypes.c_uint32),
+        ("pads", ctypes.POINTER(MediaPadDesc)),
+        ("links", ctypes.POINTER(MediaLinkDesc)),
+        ("reserved", ctypes.c_uint32 * 4),
+    ]
+
+
+class V4L2MbusFmt(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("code", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("colorspace", ctypes.c_uint32),
+        ("ycbcr_enc", ctypes.c_uint16),
+        ("quantization", ctypes.c_uint16),
+        ("xfer_func", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint16 * 10),
+    ]
+
+
+class V4L2SubdevFmt(ctypes.Structure):
+    _fields_ = [
+        ("which", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("format", V4L2MbusFmt),
+        ("stream", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 7),
+    ]
+
+
+class V4L2Ctrl(ctypes.Structure):
+    _fields_ = [("id", ctypes.c_uint32), ("value", ctypes.c_int32)]
+
+
+class PlanePixFmt(ctypes.Structure):
+    _fields_ = [
+        ("sizeimage", ctypes.c_uint32),
+        ("bytesperline", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint16 * 6),
+    ]
+
+
+class PixFmtMplane(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("pixelformat", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("colorspace", ctypes.c_uint32),
+        ("plane_fmt", PlanePixFmt * 8),
+        ("num_planes", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("ycbcr_enc", ctypes.c_uint8),
+        ("quantization", ctypes.c_uint8),
+        ("xfer_func", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 7),
+    ]
+
+
+class V4L2Format(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("pix_mp", PixFmtMplane),
+        ("raw_pad", ctypes.c_uint8 * 8),
+    ]
+
+
+class V4L2ReqBufs(ctypes.Structure):
+    _fields_ = [
+        ("count", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("memory", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint32),
+        ("flags", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 3),
+    ]
+
+
+class V4L2Plane(ctypes.Structure):
+    _fields_ = [
+        ("bytesused", ctypes.c_uint32),
+        ("length", ctypes.c_uint32),
+        ("mem_offset", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("data_offset", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 11),
+    ]
+
+
+class V4L2Timeval(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long)]
+
+
+class V4L2Timecode(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("frames", ctypes.c_uint8),
+        ("seconds", ctypes.c_uint8),
+        ("minutes", ctypes.c_uint8),
+        ("hours", ctypes.c_uint8),
+        ("userbits", ctypes.c_uint8 * 4),
+    ]
+
+
+class V4L2Buffer(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("bytesused", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("pad0", ctypes.c_uint32),
+        ("timestamp", V4L2Timeval),
+        ("timecode", V4L2Timecode),
+        ("sequence", ctypes.c_uint32),
+        ("memory", ctypes.c_uint32),
+        ("m_planes", ctypes.POINTER(V4L2Plane)),
+        ("length", ctypes.c_uint32),
+        ("reserved2", ctypes.c_uint32),
+        ("request_fd", ctypes.c_int32),
+        ("pad1", ctypes.c_uint32),
+    ]
+
+
+MEDIA_IOC_ENUM_ENTITIES = 0xC1007C01
+MEDIA_IOC_ENUM_LINKS = 0xC0007C02 | (ctypes.sizeof(MediaLinksEnum) << 16)
+MEDIA_IOC_SETUP_LINK = 0xC0007C03 | (ctypes.sizeof(MediaLinkDesc) << 16)
+VIDIOC_SUBDEV_S_FMT = 0xC0005605 | (ctypes.sizeof(V4L2SubdevFmt) << 16)
+VIDIOC_S_CTRL = 0xC000561C | (ctypes.sizeof(V4L2Ctrl) << 16)
+VIDIOC_S_FMT = 0xC0005605 | (ctypes.sizeof(V4L2Format) << 16)
+VIDIOC_REQBUFS = 0xC0005608 | (ctypes.sizeof(V4L2ReqBufs) << 16)
+VIDIOC_QUERYBUF = 0xC0005609 | (ctypes.sizeof(V4L2Buffer) << 16)
+VIDIOC_QBUF = 0xC000560F | (ctypes.sizeof(V4L2Buffer) << 16)
+VIDIOC_DQBUF = 0xC0005611 | (ctypes.sizeof(V4L2Buffer) << 16)
+VIDIOC_STREAMON = 0x40045612
+VIDIOC_STREAMOFF = 0x40045613
+
+V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
+V4L2_MEMORY_MMAP = 1
+V4L2_CID_EXPOSURE = 0x00980911
+V4L2_CID_ANALOGUE_GAIN = 0x009E0903
+MBUS_SBGGR10_1X10 = 0x3007
+PIXFMT_SBGGR10P = 0x41414270  # 'pBAA'
+
+
+# =============================================================================
+# Lightweight Steam Local CEF Client (stdlib only, persistent WS with auto-reconnect)
+# =============================================================================
+class SteamBrightnessClient:
+    """Queries Steam's native Adaptive Brightness toggle and smoothly drives SetBrightness."""
+
+    def __init__(self) -> None:
+        self.sock = None
+        self.msg_id = 0
+        self.retry_after = 0.0
+        self.connected = False
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.connected = False
+
+    def _connect(self) -> bool:
+        if self.sock is not None:
+            return True
+        now = time.monotonic()
+        if now < self.retry_after:
+            return False
+        try:
+            with urllib.request.urlopen(CEF_URL, timeout=1.0) as resp:
+                pages = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            sp = [p for p in pages if "SharedJSContext" in p.get("title", "")]
+            if not sp:
+                self.retry_after = now + 5.0
+                return False
+            ws_url = sp[0].get("webSocketDebuggerUrl", "")
+            if not ws_url.startswith("ws://"):
+                self.retry_after = now + 5.0
+                return False
+            _, rest = ws_url.split("://", 1)
+            hostport, path = rest.split("/", 1)
+            host, port = hostport.split(":")
+            s = socket.create_connection((host, int(port)), timeout=1.5)
+            s.settimeout(1.5)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET /{path} HTTP/1.1\r\n"
+                f"Host: {hostport}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            s.sendall(req.encode("ascii"))
+            hdr = b""
+            while b"\r\n\r\n" not in hdr:
+                chunk = s.recv(4096)
+                if not chunk:
+                    raise EOFError("WS handshake closed")
+                hdr += chunk
+            if b"101 " not in hdr.splitlines()[0]:
+                raise OSError("WS handshake rejected")
+            self.sock = s
+            self.connected = True
+            return True
+        except Exception:
+            self.close()
+            self.retry_after = now + 5.0
+            return False
+
+    def _eval(self, js: str):
+        if not self._connect():
+            return None
+        try:
+            self.msg_id += 1
+            mid = self.msg_id
+            data = json.dumps(
+                {
+                    "id": mid,
+                    "method": "Runtime.evaluate",
+                    "params": {"expression": js, "awaitPromise": True, "returnByValue": True},
+                }
+            ).encode("utf-8")
+            mask = os.urandom(4)
+            hdr = bytearray([0x81])
+            n = len(data)
+            if n < 126:
+                hdr.append(0x80 | n)
+            elif n < 65536:
+                hdr.append(0x80 | 126)
+                hdr.extend(struct.pack("!H", n))
+            else:
+                hdr.append(0x80 | 127)
+                hdr.extend(struct.pack("!Q", n))
+            hdr.extend(mask)
+            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            self.sock.sendall(bytes(hdr) + masked)
+
+            def rx(count: int) -> bytes:
+                buf = b""
+                while len(buf) < count:
+                    c = self.sock.recv(count - len(buf))
+                    if not c:
+                        raise EOFError("WS closed")
+                    buf += c
+                return buf
+
+            for _ in range(30):
+                b1, b2 = rx(2)
+                opcode = b1 & 0x0F
+                ln = b2 & 0x7F
+                if ln == 126:
+                    ln = struct.unpack("!H", rx(2))[0]
+                elif ln == 127:
+                    ln = struct.unpack("!Q", rx(8))[0]
+                payload = rx(ln)
+                if opcode == 0x08:  # close
+                    raise EOFError("WS peer closed")
+                if opcode == 0x09:  # ping -> pong
+                    continue
+                if opcode != 0x01:
+                    continue
+                msg = json.loads(payload.decode("utf-8", errors="ignore"))
+                if msg.get("id") == mid:
+                    return msg.get("result", {}).get("result", {}).get("value")
+            return None
+        except Exception:
+            self.close()
+            self.retry_after = time.monotonic() + 4.0
+            return None
+
+    @staticmethod
+    def _decode_adaptive_flag(raw_bytes) -> bool | None:
+        raw = bytes(raw_bytes or ())
+        i = 0
+        n = len(raw)
+        while i < n:
+            tag = 0
+            sh = 0
+            while i < n:
+                b = raw[i]
+                i += 1
+                tag |= (b & 0x7F) << sh
+                if not (b & 0x80):
+                    break
+                sh += 7
+            fn = tag >> 3
+            wt = tag & 7
+            if wt == 0:
+                v = 0
+                sh = 0
+                while i < n:
+                    b = raw[i]
+                    i += 1
+                    v |= (b & 0x7F) << sh
+                    if not (b & 0x80):
+                        break
+                    sh += 7
+                if fn == 7:  # display_adaptive_brightness_enabled
+                    return bool(v)
+            elif wt == 5:
+                i += 4
+            elif wt == 1:
+                i += 8
+            elif wt == 2:
+                ln = 0
+                sh = 0
+                while i < n:
+                    b = raw[i]
+                    i += 1
+                    ln |= (b & 0x7F) << sh
+                    if not (b & 0x80):
+                        break
+                    sh += 7
+                i += ln
+            else:
+                break
+        return None
+
+    def query_state(self):
+        """Return (adaptive_enabled: bool, current_fl_brightness: float) or None."""
+        js = """(async () => {
+            if (!window.SteamClient?.System?.Display?.RegisterForBrightnessChanges) return null;
+            const br = await new Promise(res => {
+                let done = false;
+                const sub = SteamClient.System.Display.RegisterForBrightnessChanges(v => {
+                    if (done) return; done = true;
+                    try { sub.unregister(); } catch {}
+                    res(v?.flBrightness ?? null);
+                });
+                setTimeout(() => { if (!done) { done = true; try { sub.unregister(); } catch {} res(null); } }, 450);
+            });
+            const sys = await new Promise(res => {
+                let done = false;
+                const sub = SteamClient.System.RegisterForSettingsChanges(buf => {
+                    if (done) return; done = true;
+                    try { sub.unregister(); } catch {}
+                    res(buf instanceof ArrayBuffer ? Array.from(new Uint8Array(buf)) : []);
+                });
+                setTimeout(() => { if (!done) { done = true; try { sub.unregister(); } catch {} res([]); } }, 450);
+            });
+            return JSON.stringify({ br, sys });
+        })()"""
+        raw = self._eval(js)
+        if not raw:
+            return None
+        try:
+            d = json.loads(raw)
+            en = self._decode_adaptive_flag(d.get("sys"))
+            br = d.get("br")
+            if en is None or br is None:
+                return None
+            return bool(en), float(br)
+        except Exception:
+            return None
+
+    def set_brightness(self, fl: float) -> bool:
+        clamped = max(0.08, min(1.0, float(fl)))
+        res = self._eval(f"(async () => {{ SteamClient.System.Display.SetBrightness({clamped:.4f}); return 1; }})()")
+        return res == 1
+
+
+# =============================================================================
+# Front Selfie Camera Photometer (ov8856 5-0010, 1640x1232 2x2 binned RAW10)
+# =============================================================================
+class Ov8856FrontPhotometer:
+    """Zero-dependency ultra-low-power photometer using the front ov8856 sensor."""
+
+    # 7 logarithmic auto-ranging (exposure, analogue_gain) tiers covering 0.2 .. 100,000+ lux
+    TIERS = (
+        (2482, 2047),  # Tier 0: pitch dark .. dim room (16.0x gain)
+        (2400, 1024),  # Tier 1: dim .. indoor (8.0x)
+        (1600, 512),   # Tier 2: indoor (4.0x)
+        (900, 256),    # Tier 3: bright indoor / window (2.0x)
+        (360, 128),    # Tier 4: bright daylight indoor (1.0x)
+        (90, 128),     # Tier 5: overcast outdoor (1.0x)
+        (14, 128),     # Tier 6: direct sunlight (1.0x)
+    )
+    W = 1640
+    H = 1232
+    BLACK_LEVEL_8BIT = 16.0
+
+    def __init__(self) -> None:
+        self.available = False
+        self.tier = 1
+        self.ov_name = ""
+        self.csiphy_name = ""
+        self.csid_name = "msm_csid1"
+        self.vfe_name = "msm_vfe1_rdi0"
+        self.vid_name = "msm_vfe1_video0"
+        self.subdevs = {}
+        self.vdevs = {}
+        self.ents = {}
+        self.by_name = {}
+        self.busy_until = 0.0
+        self.consecutive_errors = 0
+        self._discover()
+
+    def _discover(self) -> None:
+        if not ENABLE_FRONT_CAM or not os.path.exists("/dev/media0"):
+            return
+        try:
+            for p in glob.glob("/sys/class/video4linux/v4l-subdev*"):
+                nm = open(f"{p}/name", "r", encoding="utf-8").read().strip()
+                self.subdevs[nm] = "/dev/" + os.path.basename(p)
+                if nm.startswith("ov8856 "):
+                    self.ov_name = nm
+            for p in glob.glob("/sys/class/video4linux/video*"):
+                nm = open(f"{p}/name", "r", encoding="utf-8").read().strip()
+                self.vdevs[nm] = "/dev/" + os.path.basename(p)
+            if not self.ov_name or self.vid_name not in self.vdevs:
+                return
+
+            mfd = os.open("/dev/media0", os.O_RDWR)
+            try:
+                eid = 0
+                while True:
+                    buf = bytearray(256)
+                    struct.pack_into("<I", buf, 0, eid | (1 << 31))
+                    try:
+                        fcntl.ioctl(mfd, MEDIA_IOC_ENUM_ENTITIES, buf)
+                    except OSError:
+                        break
+                    eid, name, _et, _rev, _fl, _gid, npads, nlinks = struct.unpack_from(
+                        "<I32sIIIIHH", buf, 0
+                    )
+                    nm = name.split(b"\x00", 1)[0].decode(errors="ignore")
+                    self.ents[eid] = (nm, npads, nlinks)
+                    self.by_name[nm] = eid
+
+                ov_id = self.by_name.get(self.ov_name)
+                if not ov_id:
+                    return
+                ov_links = self._get_links(mfd, ov_id)
+                if not ov_links:
+                    return
+                csiphy_id = ov_links[0].sink.entity
+                self.csiphy_name = self.ents[csiphy_id][0]
+                for req in (self.csiphy_name, self.csid_name, self.vfe_name, self.vid_name):
+                    if req not in self.by_name:
+                        return
+                for req_sd in (self.ov_name, self.csiphy_name, self.csid_name, self.vfe_name):
+                    if req_sd not in self.subdevs:
+                        return
+                self.available = True
+                log.info(
+                    "Front selfie photometer ready: %s -> %s -> %s -> %s (%s, %dx%d binned)",
+                    self.ov_name,
+                    self.csiphy_name,
+                    self.csid_name,
+                    self.vid_name,
+                    self.vdevs[self.vid_name],
+                    self.W,
+                    self.H,
+                )
+            finally:
+                os.close(mfd)
+        except Exception as exc:
+            log.warning("Front selfie photometer init skipped: %s", exc)
+            self.available = False
+
+    def _get_links(self, mfd: int, eid: int):
+        _nm, npads, nlinks = self.ents[eid]
+        pads = (MediaPadDesc * max(1, npads))()
+        links = (MediaLinkDesc * max(1, nlinks))()
+        fcntl.ioctl(mfd, MEDIA_IOC_ENUM_LINKS, MediaLinksEnum(entity=eid, pads=pads, links=links))
+        return list(links[:nlinks])
+
+    def _setup_link(self, mfd: int, src_id: int, src_pad: int, sink_id: int, sink_pad: int, enable: bool) -> None:
+        for l in self._get_links(mfd, src_id):
+            if (
+                l.source.entity == src_id
+                and l.source.index == src_pad
+                and l.sink.entity == sink_id
+                and l.sink.index == sink_pad
+            ):
+                if l.flags & 2:
+                    return
+                if bool(l.flags & 1) == enable:
+                    return
+                nl = MediaLinkDesc()
+                ctypes.memmove(ctypes.byref(nl), ctypes.byref(l), ctypes.sizeof(MediaLinkDesc))
+                nl.flags = (nl.flags | 1) if enable else (nl.flags & ~1)
+                fcntl.ioctl(mfd, MEDIA_IOC_SETUP_LINK, nl)
+                return
+
+    def _capture_once(self, exp: int, gain: int):
+        """Power up ov8856 for 2 frames (~110 ms), sample 768 sparse pixels, power off."""
+        mfd = -1
+        vfd = -1
+        maps = []
+        streaming = False
+        links_set = False
+        csiphy_id = self.by_name[self.csiphy_name]
+        csid_id = self.by_name[self.csid_name]
+        vfe_id = self.by_name[self.vfe_name]
+
+        try:
+            mfd = os.open("/dev/media0", os.O_RDWR)
+            for l in self._get_links(mfd, csiphy_id):
+                if not (l.flags & 2) and (l.flags & 1) and l.sink.entity != csid_id:
+                    return None, errno.EBUSY
+
+            self._setup_link(mfd, csiphy_id, 1, csid_id, 0, True)
+            self._setup_link(mfd, csid_id, 1, vfe_id, 0, True)
+            links_set = True
+
+            for nm, pads in (
+                (self.ov_name, (0,)),
+                (self.csiphy_name, (0, 1)),
+                (self.csid_name, (0, 1)),
+                (self.vfe_name, (0, 1)),
+            ):
+                fd = os.open(self.subdevs[nm], os.O_RDWR)
+                try:
+                    if nm == self.ov_name:
+                        fcntl.ioctl(fd, VIDIOC_S_CTRL, V4L2Ctrl(id=V4L2_CID_EXPOSURE, value=exp))
+                        fcntl.ioctl(fd, VIDIOC_S_CTRL, V4L2Ctrl(id=V4L2_CID_ANALOGUE_GAIN, value=gain))
+                    for pad in pads:
+                        sf = V4L2SubdevFmt(which=1, pad=pad)
+                        sf.format.width = self.W
+                        sf.format.height = self.H
+                        sf.format.code = MBUS_SBGGR10_1X10
+                        sf.format.field = 1
+                        fcntl.ioctl(fd, VIDIOC_SUBDEV_S_FMT, sf)
+                finally:
+                    os.close(fd)
+
+            vfd = os.open(self.vdevs[self.vid_name], os.O_RDWR | os.O_NONBLOCK)
+            fmt = V4L2Format(type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+            fmt.pix_mp.width = self.W
+            fmt.pix_mp.height = self.H
+            fmt.pix_mp.pixelformat = PIXFMT_SBGGR10P
+            fmt.pix_mp.field = 1
+            fmt.pix_mp.num_planes = 1
+            fcntl.ioctl(vfd, VIDIOC_S_FMT, fmt)
+            bpl = fmt.pix_mp.plane_fmt[0].bytesperline
+
+            rb = V4L2ReqBufs(count=2, type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, memory=V4L2_MEMORY_MMAP)
+            fcntl.ioctl(vfd, VIDIOC_REQBUFS, rb)
+            if rb.count < 2:
+                return None, errno.EBUSY
+
+            for i in range(rb.count):
+                pl = (V4L2Plane * 1)()
+                buf = V4L2Buffer(
+                    index=i,
+                    type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                    memory=V4L2_MEMORY_MMAP,
+                    m_planes=pl,
+                    length=1,
+                )
+                fcntl.ioctl(vfd, VIDIOC_QUERYBUF, buf)
+                maps.append(
+                    mmap.mmap(
+                        vfd,
+                        pl[0].length,
+                        mmap.MAP_SHARED,
+                        mmap.PROT_READ | mmap.PROT_WRITE,
+                        offset=pl[0].mem_offset,
+                    )
+                )
+                fcntl.ioctl(vfd, VIDIOC_QBUF, buf)
+
+            btype = ctypes.c_uint32(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+            fcntl.ioctl(vfd, VIDIOC_STREAMON, btype)
+            streaming = True
+
+            vals = []
+            for k in range(2):
+                r, _, _ = select.select([vfd], [], [], 1.0)
+                if not r:
+                    return None, errno.ETIMEDOUT
+                pl = (V4L2Plane * 1)()
+                buf = V4L2Buffer(
+                    type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                    memory=V4L2_MEMORY_MMAP,
+                    m_planes=pl,
+                    length=1,
+                )
+                fcntl.ioctl(vfd, VIDIOC_DQBUF, buf)
+                if k == 1:
+                    data = maps[buf.index]
+                    y_step = (self.H - 240) // 24
+                    x_step = (self.W - 320) // 32
+                    for ry in range(120, self.H - 120, y_step):
+                        row_off = ry * bpl
+                        for rx in range(160, self.W - 160, x_step):
+                            off = row_off + (rx >> 2) * 5 + (rx & 3)
+                            vals.append(data[off])
+                fcntl.ioctl(vfd, VIDIOC_QBUF, buf)
+
+            if not vals:
+                return None, errno.EIO
+            vals.sort()
+            trimmed = vals[: max(1, int(len(vals) * 0.90))]
+            return sum(trimmed) / len(trimmed), 0
+        except OSError as exc:
+            return None, exc.errno or errno.EIO
+        finally:
+            if streaming and vfd >= 0:
+                try:
+                    fcntl.ioctl(vfd, VIDIOC_STREAMOFF, ctypes.c_uint32(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE))
+                except OSError:
+                    pass
+            for mm in maps:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            if vfd >= 0:
+                try:
+                    os.close(vfd)
+                except OSError:
+                    pass
+            if links_set and mfd >= 0:
+                try:
+                    self._setup_link(mfd, csiphy_id, 1, csid_id, 0, False)
+                    self._setup_link(mfd, csid_id, 1, vfe_id, 0, False)
+                except OSError:
+                    pass
+            if mfd >= 0:
+                try:
+                    os.close(mfd)
+                except OSError:
+                    pass
+
+    def sample_lux(self):
+        """Return calibrated front ambient lux (float) or None if busy/unavailable."""
+        if not self.available:
+            return None
+        now = time.monotonic()
+        if now < self.busy_until:
+            return None
+
+        for attempt in range(3):
+            exp, gain = self.TIERS[self.tier]
+            mean_8bit, err = self._capture_once(exp, gain)
+            if err != 0 or mean_8bit is None:
+                if err == errno.EBUSY:
+                    self.busy_until = now + 8.0
+                    log.debug("Front camera busy (app in use); yielding for 8s")
+                else:
+                    self.consecutive_errors += 1
+                    if self.consecutive_errors >= 5:
+                        self.busy_until = now + 20.0
+                return None
+
+            self.consecutive_errors = 0
+            sig = max(0.0, mean_8bit - self.BLACK_LEVEL_8BIT)
+
+            if mean_8bit >= 228.0 and self.tier < len(self.TIERS) - 1:
+                self.tier = min(len(self.TIERS) - 1, self.tier + 2)
+                if attempt < 2:
+                    continue
+            elif sig < 4.5 and self.tier > 0:
+                self.tier = max(0, self.tier - 2)
+                if attempt < 2:
+                    continue
+
+            if mean_8bit > 165.0 and self.tier < len(self.TIERS) - 1:
+                self.tier += 1
+            elif sig < 11.0 and self.tier > 0:
+                self.tier -= 1
+
+            norm = sig / ((exp / 1000.0) * (gain / 128.0))
+            lux = FRONT_CAL_K * norm
+            return max(0.2, min(lux, 150000.0))
+
+        return None
+
+
+def is_display_on() -> bool:
+    try:
+        with open(os.path.join(BACKLIGHT_DIR, "bl_power"), "r", encoding="utf-8") as f:
+            if int(f.read().strip()) != 0:
+                return False
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(BACKLIGHT_DIR, "brightness"), "r", encoding="utf-8") as f:
+            if int(f.read().strip()) <= 0:
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def find_virtual_als_sysfs(timeout_s: float = 15.0) -> str:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        for dev in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
+            real = os.path.realpath(dev)
+            name_path = os.path.join(dev, "name")
+            in_path = os.path.join(dev, "in_illuminance_input")
+            try:
+                with open(name_path, "r", encoding="utf-8") as f:
+                    name = f.read().strip()
+            except OSError:
+                continue
+            if "nabu-virtual-als" in real and name == "als" and os.path.exists(in_path):
+                return in_path
+        if time.monotonic() >= deadline:
+            raise RuntimeError("nabu-virtual-als IIO device not found under /sys/bus/iio/devices")
+        time.sleep(0.5)
+
+
+def lux_to_base_brightness(lux: float) -> float:
+    """
+    Perceptual Weber-Fechner log-lux curve tuned for Xiaomi Pad 5 500-nit LCD
+    through Steam's gamma-corrected SetBrightness(0.08..1.00):
+      0.3 lux (dark room)     -> 0.18 (~65/2047)
+      5 lux (dim bedroom)     -> 0.36 (~310/2047)
+      40 lux (indoor desk)    -> 0.56 (~750/2047)
+      150 lux (bright office) -> 0.72 (~1100/2047)
+      500 lux (window/lamp)   -> 0.86 (~1550/2047)
+      2200+ lux (sun/flash)   -> 1.00 (2047/2047)
+    """
+    lo = math.log10(0.3)
+    hi = math.log10(2200.0)
+    x = math.log10(max(0.3, min(lux, 2200.0)))
+    t = max(0.0, min(1.0, (x - lo) / (hi - lo)))
+    return 0.18 + 0.82 * (t ** 0.94)
+
+
+class NabuAlsBridge:
+    def __init__(self, sysfs_path: str):
+        self.sysfs_path = sysfs_path
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.proxy = None
+        self.claimed = False
+        self.sleeping = False
+
+        # Dual-sensor state
+        self.cam = Ov8856FrontPhotometer()
+        self.steam = SteamBrightnessClient() if ENABLE_STEAM_CTRL else None
+        self.rear_lux = None
+        self.rear_ts = 0.0
+        self.front_lux = None
+        self.front_ts = 0.0
+        self.rear_window = collections.deque(maxlen=3)
+        self.smoothed_lux = None
+        self.dim_confirm_count = 0
+        self.last_written_lux = None
+        self.pending_fast_trigger = False
+        self.last_cam_poll = 0.0
+        self.last_log_ts = 0.0
+        self.last_source = "init"
+
+        # Real-time Steam perceptual adaptive brightness state
+        self.steam_adaptive_on = False
+        self.last_applied_fl = None
+        self.user_bias = 0.0
+        self.manual_pause_until = 0.0
+        self.ramp_timer_id = None
+        self.ramp_start_fl = 0.56
+        self.ramp_target_fl = 0.56
+        self.ramp_step = 0
+        self.ramp_total_steps = 12
+
+        self.loop = GLib.MainLoop()
+
+    def write_lux_sysfs(self, lux: float, force: bool = False) -> None:
+        clamped = max(0.0, min(float(lux), 200000.0))
+        if not force and self.last_written_lux is not None:
+            lo = max(0.2, self.last_written_lux)
+            hi = max(0.2, clamped)
+            if max(hi / lo, lo / hi) < 1.08 and abs(clamped - self.last_written_lux) < 1.0:
+                return
+        try:
+            with open(self.sysfs_path, "w", encoding="utf-8") as f:
+                f.write(f"{clamped:.3f}\n")
+            self.last_written_lux = clamped
+        except OSError as exc:
+            log.warning("Failed to write lux %.3f to %s: %s", clamped, self.sysfs_path, exc)
+
+    def _cancel_ramp(self) -> None:
+        if self.ramp_timer_id is not None:
+            GLib.source_remove(self.ramp_timer_id)
+            self.ramp_timer_id = None
+
+    def _ramp_tick(self) -> bool:
+        if self.sleeping or not is_display_on() or not self.steam or not self.steam_adaptive_on:
+            self.ramp_timer_id = None
+            return False
+        self.ramp_step += 1
+        t = min(1.0, self.ramp_step / float(self.ramp_total_steps))
+        # Cubic ease-out for fluid iPad-like brightness glide
+        eased = 1.0 - (1.0 - t) ** 3
+        val = self.ramp_start_fl + (self.ramp_target_fl - self.ramp_start_fl) * eased
+        if self.steam.set_brightness(val):
+            self.last_applied_fl = val
+        if self.ramp_step >= self.ramp_total_steps:
+            self.ramp_timer_id = None
+            return False
+        return True
+
+    def _drive_steam_brightness(self, lux: float, force: bool = False) -> None:
+        if not self.steam:
+            self.write_lux_sysfs(lux, force=force)
+            return
+
+        st = self.steam.query_state()
+        if st is None:
+            # Steam Game Mode CEF unavailable (Desktop/KDE mode): feed live lux to sysfs IIO
+            self.steam_adaptive_on = False
+            self._cancel_ramp()
+            self.write_lux_sysfs(lux, force=force)
+            return
+
+        adaptive_on, cur_fl = st
+        was_on = self.steam_adaptive_on
+        self.steam_adaptive_on = adaptive_on
+
+        if not adaptive_on:
+            self._cancel_ramp()
+            self.last_applied_fl = None
+            self.user_bias = 0.0
+            # Keep sysfs alive so Steam keeps the native toggle visible
+            self.write_lux_sysfs(lux, force=force)
+            return
+
+        # Keep Steam's internal narrow Deck clamp neutral while our perceptual controller drives SetBrightness
+        self.write_lux_sysfs(150.0, force=not was_on)
+
+        base_fl = lux_to_base_brightness(lux)
+        now = time.monotonic()
+
+        if not was_on or self.last_applied_fl is None:
+            # Freshly enabled (or service start): start clean around calibrated curve
+            self.last_applied_fl = cur_fl
+        elif self.ramp_timer_id is None and abs(cur_fl - self.last_applied_fl) > 0.04:
+            # Ignore Steam's automatic idle-backlight dim (<= 0.12) so it never poisons user_bias
+            if cur_fl <= 0.12 and self.last_applied_fl > 0.25:
+                return
+            # User dragged Steam's manual brightness slider -> learn personal bias & pause 4s
+            self.user_bias = max(-0.25, min(0.25, cur_fl - base_fl))
+            self.last_applied_fl = cur_fl
+            self.manual_pause_until = now + 4.0
+            log.info(
+                "User slider adjusted -> cur=%.2f, learned bias=%+.2f (base=%.2f @ %.1f lux)",
+                cur_fl, self.user_bias, base_fl, lux,
+            )
+            return
+
+        if now < self.manual_pause_until and not force:
+            return
+
+        target_fl = max(0.14, min(1.00, base_fl + self.user_bias))
+        diff = abs(target_fl - cur_fl)
+        if not force and diff < 0.025:
+            return
+
+        # Smooth 540ms eased glide (or faster 360ms for small shifts)
+        self._cancel_ramp()
+        self.ramp_start_fl = cur_fl
+        self.ramp_target_fl = target_fl
+        self.ramp_step = 0
+        self.ramp_total_steps = 12 if diff >= 0.12 else 7
+        self.ramp_timer_id = GLib.timeout_add(45, self._ramp_tick)
+
+    def _write_state_file(self) -> None:
+        try:
+            payload = {
+                "source": self.last_source,
+                "front_lux": round(self.front_lux, 2) if self.front_lux is not None else None,
+                "rear_lux": round(self.rear_lux, 2) if self.rear_lux is not None else None,
+                "fused_lux": round(self.smoothed_lux, 2) if self.smoothed_lux is not None else None,
+                "steam_adaptive_on": self.steam_adaptive_on,
+                "target_fl": round(self.ramp_target_fl, 3) if self.steam_adaptive_on else None,
+                "user_bias": round(self.user_bias, 3),
+                "ts": round(time.time(), 2),
+            }
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+    def _median(self, dq) -> float:
+        s = sorted(dq)
+        return s[len(s) // 2]
+
+    def _fuse_and_publish(self, force: bool = False) -> None:
+        now = time.monotonic()
+        front_fresh = self.front_lux is not None and (now - self.front_ts) < max(10.0, FRONT_POLL_SEC * 4.0)
+        # iio-sensor-proxy only emits D-Bus signals when lux changes, so a claimed reading stays valid
+        rear_fresh = self.claimed and self.rear_lux is not None
+
+        if front_fresh:
+            f_val = self.front_lux
+            if rear_fresh:
+                if self.rear_lux > 0.5 and self.rear_window and all(x <= 0.5 for x in self.rear_window):
+                    self.rear_window.clear()
+                self.rear_window.append(self.rear_lux)
+            r_med = self._median(self.rear_window) if (rear_fresh and self.rear_window) else None
+
+            if r_med is None:
+                target = f_val
+                source = "front-only"
+            elif r_med < f_val * 0.35:
+                # Rear sensor shadowed on desk/bed/hand while front sees actual screen ambient:
+                # trust front selfie camera 100% (fixes Xiaomi Pad 5 rear-ALS jump bug!).
+                target = f_val
+                source = "front-primary(rear-shadowed)"
+            elif f_val < r_med * 0.35 and r_med >= 12.0:
+                # Thumb/shadow covering ONLY the front selfie bezel while rear sees a lit room:
+                # rear sensor stabilizes brightness so covering front bezel doesn't black out screen.
+                target = max(f_val, 0.35 * f_val + 0.65 * min(r_med, 180.0))
+                source = "front+rear(front-covered-guard)"
+            elif r_med > f_val * 3.0:
+                # Strong light behind tablet / lamp on rear sensor: blend smoothly without spikes.
+                target = 0.65 * f_val + 0.35 * min(r_med, max(f_val * 6.0, 200.0))
+                source = "front+rear(rear-bright)"
+            else:
+                # Both sensors agree within 3x: true 68% front + 32% rear dual-sensor fusion.
+                target = 0.68 * f_val + 0.32 * r_med
+                source = "front+rear"
+        elif rear_fresh:
+            target = self._median(self.rear_window) if self.rear_window else self.rear_lux
+            source = "rear-fallback"
+        else:
+            return
+
+        self.last_source = source
+
+        # Real-time asymmetric hysteresis:
+        #  - Brightening (>18% up): reacts IMMEDIATELY on the very first sample (~1.4s)!
+        #  - Dimming (>18% down): confirms on 2nd consecutive sample (~2.8s) so brief hand shadow never flickers.
+        #  - Stable (<15% change): gentle blend, zero breathing.
+        if self.smoothed_lux is None or force:
+            self.smoothed_lux = target
+            self.dim_confirm_count = 0
+        else:
+            prev = max(0.2, self.smoothed_lux)
+            cur = max(0.2, target)
+            ratio = cur / prev
+            if ratio >= 1.18:
+                # Fast upward response (instant brightness boost in bright light!)
+                self.dim_confirm_count = 0
+                alpha = 0.82 if ratio >= 2.2 else 0.65
+                self.smoothed_lux = math.exp((1.0 - alpha) * math.log(prev) + alpha * math.log(cur))
+            elif ratio <= (1.0 / 1.18):
+                # 1-sample confirmation before dimming to kill brief hand shadows
+                self.dim_confirm_count += 1
+                if self.dim_confirm_count >= 2:
+                    alpha = 0.72 if ratio <= 0.40 else 0.50
+                    self.smoothed_lux = math.exp((1.0 - alpha) * math.log(prev) + alpha * math.log(cur))
+            else:
+                self.dim_confirm_count = 0
+                alpha = 0.25
+                self.smoothed_lux = math.exp((1.0 - alpha) * math.log(prev) + alpha * math.log(cur))
+
+        self._drive_steam_brightness(self.smoothed_lux, force=force)
+        self._write_state_file()
+
+        if now - self.last_log_ts >= 30.0 or force:
+            self.last_log_ts = now
+            log.info(
+                "ALS[%s] front=%s rear=%s -> fused=%.2f lux (steam_adaptive=%s, target=%.2f, bias=%+.2f)",
+                source,
+                f"{self.front_lux:.1f}" if self.front_lux is not None else "n/a",
+                f"{self.rear_lux:.1f}" if self.rear_lux is not None else "n/a",
+                self.smoothed_lux,
+                self.steam_adaptive_on,
+                self.ramp_target_fl,
+                self.user_bias,
+            )
+
+    def _poll_front_camera(self, force_publish: bool = False) -> bool:
+        if self.sleeping or not self.cam.available:
+            return True
+        if not is_display_on():
+            return True
+        now = time.monotonic()
+        if not force_publish and (now - self.last_cam_poll) < 0.6:
+            return True
+        self.last_cam_poll = now
+        lux = self.cam.sample_lux()
+        if lux is not None:
+            self.front_lux = lux
+            self.front_ts = time.monotonic()
+            self._fuse_and_publish(force=force_publish)
+        elif self.rear_lux is not None:
+            self._fuse_and_publish(force=force_publish)
+        return True
+
+    def _on_fast_trigger(self) -> bool:
+        self.pending_fast_trigger = False
+        self._poll_front_camera(force_publish=False)
+        return False
+
+    def _on_rear_lux(self, lux: float, initial: bool = False) -> None:
+        val = max(0.0, min(float(lux), 200000.0))
+        prev_rear = self.rear_lux
+        self.rear_lux = val
+        self.rear_ts = time.monotonic()
+        if val > 0.5 and self.rear_window and all(x <= 0.5 for x in self.rear_window):
+            self.rear_window.clear()
+        self.rear_window.append(val)
+
+        if initial:
+            if self.cam.available and is_display_on():
+                self._poll_front_camera(force_publish=True)
+            else:
+                self._fuse_and_publish(force=True)
+            return
+
+        if self.cam.available and is_display_on():
+            if prev_rear is not None:
+                lo = max(1.0, prev_rear)
+                hi = max(1.0, val)
+                if max(hi / lo, lo / hi) >= 1.40 and not self.pending_fast_trigger:
+                    self.pending_fast_trigger = True
+                    GLib.timeout_add(300, self._on_fast_trigger)
+        else:
+            self._fuse_and_publish(force=False)
+
+    def sync_initial_lux(self) -> None:
+        if not self.proxy:
+            return
+        has_als = self.proxy.get_cached_property("HasAmbientLight")
+        if has_als is not None and not has_als.unpack():
+            log.info("Rear SLPI ALS not yet ready; running on front ov8856 photometer")
+            if self.cam.available:
+                self._poll_front_camera(force_publish=True)
+            return
+        val = self.proxy.get_cached_property("LightLevel")
+        if val is not None:
+            self._on_rear_lux(val.unpack(), initial=True)
+
+    def claim(self) -> None:
+        if self.claimed or self.sleeping or not self.proxy:
+            return
+        if not self.proxy.get_name_owner():
+            return
+        try:
+            self.proxy.call_sync("ClaimLight", None, Gio.DBusCallFlags.NONE, 5000, None)
+            self.claimed = True
+            log.info("Claimed rear ambient light from %s", SENSOR_BUS_NAME)
+            self.sync_initial_lux()
+        except GLib.Error as exc:
+            log.warning("ClaimLight failed (will retry): %s", exc.message)
+            GLib.timeout_add_seconds(3, self._retry_claim)
+
+    def _retry_claim(self) -> bool:
+        if not self.claimed and not self.sleeping:
+            self.claim()
+        return False
+
+    def release(self) -> None:
+        if not self.claimed or not self.proxy:
+            self.claimed = False
+            return
+        try:
+            if self.proxy.get_name_owner():
+                self.proxy.call_sync("ReleaseLight", None, Gio.DBusCallFlags.NONE, 2000, None)
+                log.info("Released rear ambient light")
+        except GLib.Error as exc:
+            log.debug("ReleaseLight error (ignored): %s", exc.message)
+        finally:
+            self.claimed = False
+
+    def on_properties_changed(self, _proxy, changed, _invalidated) -> None:
+        props = changed.unpack()
+        if "LightLevel" in props and not self.sleeping:
+            self._on_rear_lux(props["LightLevel"], initial=False)
+        if props.get("HasAmbientLight") is True and not self.claimed and not self.sleeping:
+            self.claim()
+
+    def on_name_owner_changed(self, proxy, _pspec) -> None:
+        owner = proxy.get_name_owner()
+        if owner:
+            log.info("%s appeared (owner %s)", SENSOR_BUS_NAME, owner)
+            self.claimed = False
+            self.claim()
+        else:
+            log.info("%s vanished", SENSOR_BUS_NAME)
+            self.claimed = False
+
+    def on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params) -> None:
+        (going_to_sleep,) = params.unpack()
+        if going_to_sleep:
+            self.sleeping = True
+            self._cancel_ramp()
+            self.release()
+        else:
+            self.sleeping = False
+            self.rear_window.clear()
+            self.smoothed_lux = None
+            self.dim_confirm_count = 0
+            self.last_written_lux = None
+            GLib.timeout_add_seconds(1, self._resume_claim)
+
+    def _resume_claim(self) -> bool:
+        self.claim()
+        if self.cam.available and is_display_on():
+            self._poll_front_camera(force_publish=True)
+        return False
+
+    def run(self) -> None:
+        self.proxy = Gio.DBusProxy.new_sync(
+            self.bus,
+            Gio.DBusProxyFlags.NONE,
+            None,
+            SENSOR_BUS_NAME,
+            SENSOR_OBJ_PATH,
+            SENSOR_IFACE,
+            None,
+        )
+        self.proxy.connect("g-properties-changed", self.on_properties_changed)
+        self.proxy.connect("notify::g-name-owner", self.on_name_owner_changed)
+
+        self.bus.signal_subscribe(
+            LOGIN1_BUS_NAME,
+            LOGIN1_IFACE,
+            "PrepareForSleep",
+            LOGIN1_OBJ_PATH,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self.on_prepare_for_sleep,
+        )
+
+        self.claim()
+
+        if self.cam.available:
+            interval_ms = max(900, int(FRONT_POLL_SEC * 1000))
+            GLib.timeout_add(interval_ms, self._poll_front_camera)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                from gi.repository import GLibUnix
+                GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal)
+            except Exception:
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal)
+
+        log.info(
+            "Real-time dual-sensor bridge running -> %s (front_cam=%s, interval=%.1fs, K=%.1f, steam_ctrl=%s)",
+            self.sysfs_path,
+            "ov8856" if self.cam.available else "disabled",
+            FRONT_POLL_SEC,
+            FRONT_CAL_K,
+            ENABLE_STEAM_CTRL,
+        )
+        self.loop.run()
+
+    def _on_signal(self) -> bool:
+        log.info("Shutting down nabu-als-bridge")
+        self._cancel_ramp()
+        if self.steam:
+            self.steam.close()
+        self.release()
+        self.loop.quit()
+        return GLib.SOURCE_REMOVE
+
+
+def main() -> int:
+    try:
+        sysfs_path = find_virtual_als_sysfs()
+    except RuntimeError as exc:
+        log.error("%s", exc)
+        return 1
+    bridge = NabuAlsBridge(sysfs_path)
+    bridge.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

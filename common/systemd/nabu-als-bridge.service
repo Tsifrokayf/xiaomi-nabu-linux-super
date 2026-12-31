@@ -1,0 +1,15 @@
+[Unit]
+Description=Xiaomi Pad 5 (nabu) SLPI-to-IIO Ambient Light Bridge
+After=iio-sensor-proxy.service hexagonrpcd-sdsp.service systemd-udev-settle.service
+Wants=iio-sensor-proxy.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/nabu-super/nabu-als-bridge
+Restart=on-failure
+RestartSec=3
+CPUAffinity=0-3
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

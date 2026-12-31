@@ -1,0 +1,10 @@
+# Xiaomi Pad 5 (nabu) magnetic Pogo-Pin keyboard dock touchpad (3206:3ffc, if01):
+# Its HID firmware advertises ABS_X/ABS_Y + BTN_0/BTN_1 with PROP=0, causing
+# SDL2, Steam, and Wine/Proton winebus.sys to misclassify the touchpad as a
+# DirectInput joystick (HID_DEVICE_UP:0001_U:0004). That phantom joystick steals
+# DirectInput Joystick Id 0 inside Wine prefixes, breaking gamepad input in
+# DirectInput-dependent games such as Dark Souls II (236430).
+# Gamescope (seatd) and KWin (systemd-logind) open input devices as root, so
+# restricting this touchpad evdev node to root:root 0600 keeps the touchpad
+# working everywhere while completely hiding it from SDL2/Steam/Wine.
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="3206", ATTRS{id/product}=="3ffc", ENV{ID_INPUT_TOUCHPAD}=="1", GROUP="root", MODE="0600", TAG-="uaccess", ENV{ID_INPUT_JOYSTICK}=""

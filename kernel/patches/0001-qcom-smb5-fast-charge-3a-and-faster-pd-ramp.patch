@@ -8,8 +8,10 @@ On Xiaomi Pad 5 (nabu / PM8150B + LN8000 + Sunwoda 8720 mAh battery):
    5V/3A, 9V/2A, low-VBAT, and CV-taper charging speed by +54% while LN8000
    continues to handle 2:1 direct charging up to 33 W over USB-PD / PPS.
 2. USB-PD chargers negotiate over CC and never complete BC1.2 D+/D- APSD.
-   Reducing APSD retries from 5x3s (15s stall) to 2x1.5s (3s) makes PD
-   fallback and fast-charge ramp-up engage 5x faster on plug-in.
+   Reducing APSD retries from 5x3s (15s stall) to 2x2.5s (5s) makes PD
+   fallback and fast-charge ramp-up engage 3x faster on plug-in while
+   preserving full 1-2s hardware APSD detection margin for slow 500 mA
+   USB-A SDP ports.
 ---
  drivers/power/supply/qcom_bms/qcom_smb5.c | 10 +++++-----
  1 file changed, 5 insertions(+), 5 deletions(-)
@@ -24,7 +26,7 @@ index 111111111111..222222222222 100644
   */
 -#define APSD_RETRY_MS 3000
 -#define APSD_MAX_RETRIES 5
-+#define APSD_RETRY_MS 1500
++#define APSD_RETRY_MS 2500
 +#define APSD_MAX_RETRIES 2
  
  /*

@@ -28,20 +28,21 @@ fi
 if [ -f /usr/lib/firmware/qcom/a640_gmu.bin.xz ]; then
     rm -f /usr/lib/firmware/qcom/a640_gmu.bin
 fi
-%systemd_post nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service
+%systemd_post nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service nabu-als-bridge.service
 udevadm control --reload-rules 2>/dev/null || true
 
 %preun
-%systemd_preun nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service nabu-wifi-shutdown.service
+%systemd_preun nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service nabu-als-bridge.service nabu-wifi-shutdown.service
 
 %postun
-%systemd_postun_with_restart nabu-ppsd.service nabu-isolator.service
+%systemd_postun_with_restart nabu-ppsd.service nabu-isolator.service nabu-als-bridge.service
 
 %files
 %license LICENSE
 %doc README.md README_EN.md
 %config(noreplace) /etc/nabu-super/device.env
 %{_bindir}/nabu-charge-status
+%{_bindir}/nabu-bypass
 %{_bindir}/nabu-status
 /usr/libexec/nabu-super/
 /etc/systemd/system/nabu-*.service

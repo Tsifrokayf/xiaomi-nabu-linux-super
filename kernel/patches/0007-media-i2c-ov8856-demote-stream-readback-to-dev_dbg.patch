@@ -1,0 +1,25 @@
+From: Tsifrokayf <tsifrokayf@users.noreply.github.com>
+Subject: [PATCH] media: i2c: ov8856: demote stream readback register dump to dev_dbg
+
+When the front ov8856 camera is sampled briefly for adaptive brightness
+metering (nabu-als-bridge), printing 7 dev_info register readback lines
+on every STREAMON floods dmesg/journald. Demote to dev_dbg.
+---
+ drivers/media/i2c/ov8856.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ov8856.c b/drivers/media/i2c/ov8856.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/i2c/ov8856.c
++++ b/drivers/media/i2c/ov8856.c
+@@ -2053,7 +2053,7 @@ static int ov8856_start_streaming(struct ov8856 *ov8856)
+ 				"failed to read back register 0x%04x: %d\n",
+ 				debug_regs[i], ret);
+ 		else
+-			dev_info(&client->dev, "stream readback 0x%04x=0x%02x\n",
++			dev_dbg(&client->dev, "stream readback 0x%04x=0x%02x\n",
+ 				 debug_regs[i], val);
+ 	}
+ 
+-- 
+2.47.0

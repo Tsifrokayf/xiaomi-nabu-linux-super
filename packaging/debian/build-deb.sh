@@ -48,7 +48,7 @@ if [ -f /usr/lib/firmware/qcom/a640_gmu.bin.xz ]; then
     rm -f /usr/lib/firmware/qcom/a640_gmu.bin
 fi
 systemctl daemon-reload 2>/dev/null || true
-systemctl enable nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service 2>/dev/null || true
+systemctl enable nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service nabu-als-bridge.service 2>/dev/null || true
 udevadm control --reload-rules 2>/dev/null || true
 sysctl --system >/dev/null 2>&1 || true
 echo "==> xiaomi-nabu-super installed! Reboot once for full effect, then run: nabu-status"
@@ -57,7 +57,7 @@ EOF
 cat > "$ROOT/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
-systemctl disable --now nabu-ppsd.service nabu-isolator.service nabu-wifi-bt-fw.service nabu-wifi-shutdown.service 2>/dev/null || true
+systemctl disable --now nabu-ppsd.service nabu-isolator.service nabu-wifi-bt-fw.service nabu-wifi-shutdown.service nabu-als-bridge.service 2>/dev/null || true
 EOF
 
 chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm"

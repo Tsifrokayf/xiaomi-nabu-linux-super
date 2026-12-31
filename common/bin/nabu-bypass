@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Hardware SMB5 bypass charging, charge-limit, and GPU/CPU thermal limit control
+# for Xiaomi Pad 5 (nabu) on mainline Linux 7.4.
+set -euo pipefail
+
+BAT="/sys/class/power_supply/qcom-battery"
+USB="/sys/class/power_supply/qcom-usb"
+START_F="$BAT/charge_control_start_threshold"
+END_F="$BAT/charge_control_end_threshold"
+
+usage() {
+    echo "Usage: nabu-bypass [status | on | off | limit <55-100> | thermal [gpu <65-92>] [cpu <65-95>] | thermal <gpu_c> <cpu_c>]"
+}
+
+set_zone_trips() {
+    local tz="$1" t0="$2" t1="$3" cur1
+    [ -w "$tz/trip_point_0_temp" ] || return 0
+    cur1=$(cat "$tz/trip_point_1_temp" 2>/dev/null || echo 110000)
+    if [ -w "$tz/trip_point_1_temp" ] && [ "$t0" -ge "$cur1" ]; then
+        echo "$t1" > "$tz/trip_point_1_temp"
+        echo "$t0" > "$tz/trip_point_0_temp"
+    else
+        echo "$t0" > "$tz/trip_point_0_temp"
+        [ -w "$tz/trip_point_1_temp" ] && echo "$t1" > "$tz/trip_point_1_temp"
+    fi
+}
+
+apply_gpu_limit() {
+    local c="$1" hot
+    if ! [[ "$c" =~ ^[0-9]+$ ]] || [ "$c" -lt 65 ] || [ "$c" -gt 92 ]; then
+        echo "Error: GPU thermal limit must be 65..92 °C" >&2
+        exit 1
+    fi
+    hot=$(( c + 3 ))
+    [ "$hot" -gt 95 ] && hot=95
+    for tz in /sys/class/thermal/thermal_zone*; do
+        [ "$(cat "$tz/type" 2>/dev/null)" = "gpu-top-thermal" ] || continue
+        set_zone_trips "$tz" $(( c * 1000 )) $(( hot * 1000 ))
+    done
+}
+
+apply_cpu_limit() {
+    local c="$1" st2
+    if ! [[ "$c" =~ ^[0-9]+$ ]] || [ "$c" -lt 65 ] || [ "$c" -gt 95 ]; then
+        echo "Error: CPU thermal limit must be 65..95 °C" >&2
+        exit 1
+    fi
+    st2=$(( c + 5 ))
+    [ "$st2" -gt 98 ] && st2=98
+    for tz in /sys/class/thermal/thermal_zone*; do
+        local tn
+        tn=$(cat "$tz/type" 2>/dev/null || true)
+        if [[ "$tn" =~ ^cpu[0-7](-(top|bottom))?-thermal$ ]]; then
+            set_zone_trips "$tz" $(( c * 1000 )) $(( st2 * 1000 ))
+        fi
+    done
+}
+
+show_status() {
+    local start end cap st cur_ma v_mv temp usb_on icl_ma r1042 gpu_t gpu_f gpu_lim cpu_t cpu_lim
+    start=$(cat "$START_F" 2>/dev/null || echo "?")
+    end=$(cat "$END_F" 2>/dev/null || echo "?")
+    cap=$(cat "$BAT/capacity" 2>/dev/null || echo "?")
+    st=$(cat "$BAT/status" 2>/dev/null || echo "?")
+    cur_ma=$(( $(cat "$BAT/current_now" 2>/dev/null || echo 0) / 1000 ))
+    v_mv=$(( $(cat "$BAT/voltage_now" 2>/dev/null || echo 0) / 1000 ))
+    temp=$(awk -v t="$(cat "$BAT/temp" 2>/dev/null || echo 0)" 'BEGIN{printf "%.1f", t/10}')
+    usb_on=$(cat "$USB/online" 2>/dev/null || echo 0)
+    icl_ma=$(( $(cat "$USB/input_current_limit" 2>/dev/null || echo 0) / 1000 ))
+    r1042=$(grep '^1042:' /sys/kernel/debug/regmap/0-02/registers 2>/dev/null | awk '{print $2}' || echo "n/a")
+    gpu_f=$(( $(cat /sys/class/devfreq/2c00000.gpu/cur_freq 2>/dev/null || echo 0) / 1000000 ))
+    gpu_t="?"
+    gpu_lim="?"
+    cpu_t="0"
+    cpu_lim="?"
+    for tz in /sys/class/thermal/thermal_zone*; do
+        local tn tv
+        tn=$(cat "$tz/type" 2>/dev/null || true)
+        tv=$(cat "$tz/temp" 2>/dev/null || echo 0)
+        if [ "$tn" = "gpu-top-thermal" ]; then
+            gpu_t=$(awk -v t="$tv" 'BEGIN{printf "%.1f", t/1000}')
+            gpu_lim=$(( $(cat "$tz/trip_point_0_temp" 2>/dev/null || echo 0) / 1000 ))
+        elif [[ "$tn" =~ ^cpu[0-7](-(top|bottom))?-thermal$ ]]; then
+            [ "$tv" -gt "$cpu_t" ] && cpu_t="$tv"
+            if [ "$tn" = "cpu7-top-thermal" ]; then
+                cpu_lim=$(( $(cat "$tz/trip_point_0_temp" 2>/dev/null || echo 0) / 1000 ))
+            fi
+        fi
+    done
+    cpu_t=$(awk -v t="$cpu_t" 'BEGIN{printf "%.1f", t/1000}')
+
+    local mode="NORMAL (100%)"
+    if [ "$end" != "?" ] && [ "$end" -le 21 ] 2>/dev/null; then
+        mode="BYPASS (HW hold, safety floor 21%)"
+    elif [ "$end" != "?" ] && [ "$end" -lt 100 ] 2>/dev/null; then
+        mode="CHARGE LIMIT (${start}%..${end}%)"
+    fi
+
+    echo "Mode:       $mode"
+    echo "PM8150B:    reg 0x1042 = $r1042 (00=bypass hold, 01=charging enabled)"
+    echo "Battery:    ${cap}% | ${st} | ${cur_ma} mA | ${v_mv} mV | ${temp} °C"
+    echo "USB-C:      online=${usb_on} | ICL=${icl_ma} mA"
+    echo "GPU:        ${gpu_t} °C (limit ${gpu_lim} °C) @ ${gpu_f} MHz"
+    echo "CPU:        ${cpu_t} °C (limit ${cpu_lim} °C)"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    status)
+        show_status
+        ;;
+    on)
+        echo 0 > "$START_F"
+        echo 21 > "$END_F"
+        sleep 0.5
+        show_status
+        ;;
+    off)
+        echo 0 > "$START_F"
+        echo 100 > "$END_F"
+        sleep 0.5
+        show_status
+        ;;
+    limit)
+        lim="${2:-80}"
+        if ! [[ "$lim" =~ ^[0-9]+$ ]] || [ "$lim" -lt 55 ] || [ "$lim" -gt 100 ]; then
+            echo "Error: limit must be 55..100" >&2
+            exit 1
+        fi
+        echo 0 > "$START_F"
+        echo "$lim" > "$END_F"
+        if [ "$lim" -lt 100 ]; then
+            start=$(( lim - 5 ))
+            [ "$start" -lt 20 ] && start=20
+            echo "$start" > "$START_F"
+        fi
+        sleep 0.5
+        show_status
+        ;;
+    thermal)
+        shift || true
+        if [ $# -eq 0 ]; then
+            show_status
+        elif [ $# -eq 2 ] && [[ "$1" =~ ^[0-9]+$ ]] && [[ "$2" =~ ^[0-9]+$ ]]; then
+            apply_gpu_limit "$1"
+            apply_cpu_limit "$2"
+            show_status
+        else
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    gpu) apply_gpu_limit "${2:?missing GPU temp}"; shift 2 ;;
+                    cpu) apply_cpu_limit "${2:?missing CPU temp}"; shift 2 ;;
+                    *) usage; exit 1 ;;
+                esac
+            done
+            show_status
+        fi
+        ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac

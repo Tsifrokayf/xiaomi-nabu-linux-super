@@ -92,10 +92,9 @@ def supports_pps(tcpm: Path) -> bool:
 
 
 def pps_is_active(tcpm: Path) -> bool:
-    # TCPM online=2 indicates active PPS mode; usb_type shows [PD_PPS]
-    if read_int(tcpm / "online", 0) == 2:
-        return True
-    return "[PD_PPS]" in read_text(tcpm / "usb_type")
+    # TCPM online=2 strictly indicates active PPS APDO mode; usb_type can still
+    # show [PD_PPS] while online=1 (fixed PD taper) on PPS-capable powerbanks.
+    return read_int(tcpm / "online", 0) == 2
 
 
 def disable_pps(tcpm: Path) -> None:
@@ -146,9 +145,11 @@ def main() -> int:
         if charge_end <= 0:
             charge_end = 100
 
+        bypass_active = charge_end <= 21 or (charge_end < 100 and soc >= charge_end)
         soc_cap = min(PPS_EXIT_SOC, max(20, charge_end - 2))
         should_pps = (
-            vbat >= PPS_MIN_VBAT_UV
+            not bypass_active
+            and vbat >= PPS_MIN_VBAT_UV
             and vbat <= PPS_MAX_VBAT_UV
             and temp < TEMP_HOT_DECI_C
             and status != "Full"

@@ -38,7 +38,9 @@ echo "==> Installing xiaomi-nabu-linux-super hardware & optimization stack..."
 inst 755 "$REPO_ROOT/common/bin/nabu-ppsd"          "/usr/libexec/nabu-super/nabu-ppsd"
 inst 755 "$REPO_ROOT/common/bin/nabu-wifi-bt-fw"    "/usr/libexec/nabu-super/nabu-wifi-bt-fw"
 inst 755 "$REPO_ROOT/common/bin/nabu-isolator"      "/usr/libexec/nabu-super/nabu-isolator"
+inst 755 "$REPO_ROOT/common/bin/nabu-als-bridge"    "/usr/libexec/nabu-super/nabu-als-bridge"
 inst 755 "$REPO_ROOT/common/bin/nabu-charge-status" "/usr/bin/nabu-charge-status"
+inst 755 "$REPO_ROOT/common/bin/nabu-bypass"        "/usr/bin/nabu-bypass"
 inst 755 "$REPO_ROOT/common/bin/nabu-status"        "/usr/bin/nabu-status"
 inst 644 "$REPO_ROOT/common/etc/nabu-device.env"    "/etc/nabu-super/device.env"
 
@@ -47,6 +49,7 @@ inst 644 "$REPO_ROOT/common/systemd/nabu-ppsd.service"             "/etc/systemd
 inst 644 "$REPO_ROOT/common/systemd/nabu-wifi-bt-fw.service"       "/etc/systemd/system/nabu-wifi-bt-fw.service"
 inst 644 "$REPO_ROOT/common/systemd/nabu-isolator.service"         "/etc/systemd/system/nabu-isolator.service"
 inst 644 "$REPO_ROOT/common/systemd/nabu-dsp-boot.service"         "/etc/systemd/system/nabu-dsp-boot.service"
+inst 644 "$REPO_ROOT/common/systemd/nabu-als-bridge.service"       "/etc/systemd/system/nabu-als-bridge.service"
 inst 644 "$REPO_ROOT/common/systemd/nabu-wifi-shutdown.service"    "/etc/systemd/system/nabu-wifi-shutdown.service"
 inst 644 "$REPO_ROOT/common/systemd/hexagonrpcd-sdsp-slpi.conf"    "/etc/systemd/system/hexagonrpcd-sdsp.service.d/10-nabu-slpi.conf"
 inst 644 "$REPO_ROOT/common/systemd/system.slice-little.conf"      "/etc/systemd/system/system.slice.d/10-nabu-little-cores.conf"
@@ -82,7 +85,7 @@ fi
 
 if [ -z "$DESTDIR" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
-    systemctl enable --now nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service || true
+    systemctl enable --now nabu-wifi-bt-fw.service nabu-ppsd.service nabu-isolator.service nabu-dsp-boot.service nabu-als-bridge.service || true
     [ "$ENABLE_WIFI_SHUTDOWN" = "1" ] && systemctl enable nabu-wifi-shutdown.service || true
     sysctl --system >/dev/null 2>&1 || true
     systemd-tmpfiles --create /etc/tmpfiles.d/90-nabu-mm.conf 2>/dev/null || true

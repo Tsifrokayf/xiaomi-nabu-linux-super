@@ -1,0 +1,218 @@
+From: Armada Nabu Port <armada-nabu@local>
+Subject: [PATCH] iio: light: add nabu virtual ALS sysfs bridge for Steam Adaptive Brightness
+
+On Xiaomi Pad 5 (SM8150 / nabu), the physical ambient light sensor is
+attached to the Qualcomm SLPI DSP and exposed to Linux via libssc and
+iio-sensor-proxy rather than a direct APPS-CPU I2C IIO device.
+
+Steam Game Mode's native Adaptive Brightness controller (steamclient.so)
+only scans /sys/bus/iio/devices/iio:device* for an IIO light sensor whose
+name matches "ltrf216a" (model 1), "opt3001" (model 2), or "als" (model 3,
+calibration gain 1.0). For model 3 ("als"), steamclient.so specifically
+reads in_illuminance_raw as a floating-point lux value (while other tools
+and models 1/2 read in_illuminance_input).
+
+Add a lightweight virtual IIO platform driver ("nabu-virtual-als") that
+registers an IIO device named "als" with both in_illuminance_raw and
+in_illuminance_input (root-writable 0644, world-readable, backed by the
+same lux state). A companion event-driven userspace bridge
+(nabu-als-bridge) mirrors live Qualcomm SLPI lux readings from
+net.hadess.SensorProxy into the driver with zero polling overhead,
+unlocking native Steam Adaptive Brightness.
+
+Signed-off-by: Armada Nabu Port <armada-nabu@local>
+---
+ drivers/iio/light/Kconfig    |  13 +++
+ drivers/iio/light/Makefile   |   1 +
+ drivers/iio/light/nabu_als.c | 146 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 160 insertions(+)
+ create mode 100644 drivers/iio/light/nabu_als.c
+
+diff --git a/drivers/iio/light/Kconfig b/drivers/iio/light/Kconfig
+index 111111111111..222222222222 100644
+--- a/drivers/iio/light/Kconfig
++++ b/drivers/iio/light/Kconfig
+@@ -702,4 +702,17 @@ config ZOPT2201
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called zopt2201.
+ 
++config NABU_VIRTUAL_ALS
++	tristate "Virtual IIO Ambient Light Sensor bridge (Xiaomi Pad 5 / SLPI)"
++	help
++	  Say Y here to expose a virtual IIO ambient light sensor named "als"
++	  with writable in_illuminance_raw and in_illuminance_input sysfs
++	  attributes. Userspace bridges reading Qualcomm SLPI sensors (via
++	  libssc / iio-sensor-proxy) can mirror live lux readings here so
++	  clients that only read standard IIO sysfs (such as Steam Game Mode
++	  Adaptive Brightness) work natively.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called nabu_als.
++
+ endmenu
+diff --git a/drivers/iio/light/Makefile b/drivers/iio/light/Makefile
+index 111111111111..222222222222 100644
+--- a/drivers/iio/light/Makefile
++++ b/drivers/iio/light/Makefile
+@@ -66,3 +66,4 @@ obj-$(CONFIG_VEML6070)		+= veml6070.o
+ obj-$(CONFIG_VEML6075)		+= veml6075.o
+ obj-$(CONFIG_VL6180)		+= vl6180.o
+ obj-$(CONFIG_ZOPT2201)		+= zopt2201.o
++obj-$(CONFIG_NABU_VIRTUAL_ALS)	+= nabu_als.o
+diff --git a/drivers/iio/light/nabu_als.c b/drivers/iio/light/nabu_als.c
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/iio/light/nabu_als.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Virtual IIO Ambient Light Sensor bridge for Xiaomi Pad 5 (nabu)
++ *
++ * Exposes an IIO device named "als" with writable in_illuminance_raw and
++ * in_illuminance_input so userspace bridges (nabu-als-bridge reading
++ * Qualcomm SLPI via iio-sensor-proxy) can feed real hardware ambient light
++ * readings to Steam Game Mode's native Adaptive Brightness controller.
++ */
++
++#include <linux/init.h>
++#include <linux/iio/iio.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define NABU_ALS_MAX_LUX 200000
++
++struct nabu_als_data {
++	spinlock_t lock;
++	int lux_int;
++	int lux_micro;
++};
++
++static int nabu_als_read_raw(struct iio_dev *indio_dev,
++			     struct iio_chan_spec const *chan,
++			     int *val, int *val2, long mask)
++{
++	struct nabu_als_data *data = iio_priv(indio_dev);
++	unsigned long flags;
++
++	if (mask != IIO_CHAN_INFO_PROCESSED && mask != IIO_CHAN_INFO_RAW)
++		return -EINVAL;
++
++	spin_lock_irqsave(&data->lock, flags);
++	*val = data->lux_int;
++	*val2 = data->lux_micro;
++	spin_unlock_irqrestore(&data->lock, flags);
++
++	return IIO_VAL_INT_PLUS_MICRO;
++}
++
++static int nabu_als_write_raw(struct iio_dev *indio_dev,
++			      struct iio_chan_spec const *chan,
++			      int val, int val2, long mask)
++{
++	struct nabu_als_data *data = iio_priv(indio_dev);
++	unsigned long flags;
++
++	if (mask != IIO_CHAN_INFO_PROCESSED && mask != IIO_CHAN_INFO_RAW)
++		return -EINVAL;
++	if (val < 0 || val2 < 0 || val > NABU_ALS_MAX_LUX || val2 >= 1000000)
++		return -EINVAL;
++
++	spin_lock_irqsave(&data->lock, flags);
++	data->lux_int = val;
++	data->lux_micro = val2;
++	spin_unlock_irqrestore(&data->lock, flags);
++
++	return 0;
++}
++
++static int nabu_als_write_raw_get_fmt(struct iio_dev *indio_dev,
++				      struct iio_chan_spec const *chan,
++				      long mask)
++{
++	return IIO_VAL_INT_PLUS_MICRO;
++}
++
++static const struct iio_chan_spec nabu_als_channels[] = {
++	{
++		.type = IIO_LIGHT,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED) |
++				      BIT(IIO_CHAN_INFO_RAW),
++	},
++};
++
++static const struct iio_info nabu_als_info = {
++	.read_raw = nabu_als_read_raw,
++	.write_raw = nabu_als_write_raw,
++	.write_raw_get_fmt = nabu_als_write_raw_get_fmt,
++};
++
++static int nabu_als_probe(struct platform_device *pdev)
++{
++	struct iio_dev *indio_dev;
++	struct nabu_als_data *data;
++
++	indio_dev = devm_iio_device_alloc(&pdev->dev, sizeof(*data));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	data = iio_priv(indio_dev);
++	spin_lock_init(&data->lock);
++	/* Sensible indoor default until nabu-als-bridge pushes live SLPI lux */
++	data->lux_int = 100;
++	data->lux_micro = 0;
++
++	indio_dev->name = "als";
++	indio_dev->info = &nabu_als_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = nabu_als_channels;
++	indio_dev->num_channels = ARRAY_SIZE(nabu_als_channels);
++
++	return devm_iio_device_register(&pdev->dev, indio_dev);
++}
++
++static struct platform_driver nabu_als_driver = {
++	.driver = {
++		.name = "nabu-virtual-als",
++	},
++	.probe = nabu_als_probe,
++};
++
++static struct platform_device *nabu_als_pdev;
++
++static int __init nabu_als_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&nabu_als_driver);
++	if (ret)
++		return ret;
++
++	nabu_als_pdev = platform_device_register_simple("nabu-virtual-als",
++							PLATFORM_DEVID_NONE,
++							NULL, 0);
++	if (IS_ERR(nabu_als_pdev)) {
++		ret = PTR_ERR(nabu_als_pdev);
++		platform_driver_unregister(&nabu_als_driver);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void __exit nabu_als_exit(void)
++{
++	platform_device_unregister(nabu_als_pdev);
++	platform_driver_unregister(&nabu_als_driver);
++}
++
++module_init(nabu_als_init);
++module_exit(nabu_als_exit);
++
++MODULE_DESCRIPTION("Virtual IIO Ambient Light Sensor bridge for Xiaomi Pad 5 (nabu)");
++MODULE_AUTHOR("Armada-Nabu / NabuSuper");
++MODULE_LICENSE("GPL");
+-- 
+2.47.0

@@ -1,0 +1,4 @@
+# Prevent iio-sensor-proxy from claiming the virtual Steam ALS bridge
+# (nabu-virtual-als mirrors Qualcomm SLPI ssc-light lux into /sys/bus/iio
+# so Steam Game Mode can expose native Adaptive Brightness).
+ACTION=="add|change", SUBSYSTEM=="iio", KERNELS=="nabu-virtual-als", ENV{IIO_SENSOR_PROXY_TYPE}="", ENV{SYSTEMD_WANTS}=""

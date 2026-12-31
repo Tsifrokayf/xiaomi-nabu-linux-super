@@ -35,6 +35,8 @@ echo "==> Applying verified NabuSuper kernel patches..."
 PATCHES=(
     "0003-drm-msm-adreno-nabu-super-devfreq-boost.patch"
     "0005-nvmem-qcom-spmi-sdam-fix-nvmem-size-for-offset-base.patch"
+    "0006-iio-light-add-nabu-virtual-als-bridge.patch"
+    "0007-media-i2c-ov8856-demote-stream-readback-to-dev_dbg.patch"
 )
 if [ "$ENABLE_FAST_CHARGE" = "1" ]; then
     PATCHES=("0001-qcom-smb5-fast-charge-3a-and-faster-pd-ramp.patch" "${PATCHES[@]}")

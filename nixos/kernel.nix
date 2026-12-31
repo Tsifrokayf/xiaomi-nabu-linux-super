@@ -19,6 +19,14 @@ let
       name = "0005-nvmem-qcom-spmi-sdam-fix-nvmem-size-for-offset-base";
       patch = ../kernel/patches/0005-nvmem-qcom-spmi-sdam-fix-nvmem-size-for-offset-base.patch;
     }
+    {
+      name = "0006-iio-light-add-nabu-virtual-als-bridge";
+      patch = ../kernel/patches/0006-iio-light-add-nabu-virtual-als-bridge.patch;
+    }
+    {
+      name = "0007-media-i2c-ov8856-demote-stream-readback-to-dev_dbg";
+      patch = ../kernel/patches/0007-media-i2c-ov8856-demote-stream-readback-to-dev_dbg.patch;
+    }
   ];
 
   fastChargePatches = lib.optionals enableFastCharge [
@@ -120,6 +128,25 @@ buildLinux (
       HID_PLAYSTATION = module;
       HID_NINTENDO = module;
       JOYSTICK_XPAD = module;
+
+      # Android APK runtimes (Valve Lepton + Waydroid): Rust Binder + BinderFS (Linux 7.4) + native EROFS
+      RUST = yes;
+      ANDROID_BINDER_IPC_RUST = yes;
+      ANDROID_BINDER_DEVICES = freeform "binder,hwbinder,vndbinder";
+      EROFS_FS = yes;
+      EROFS_FS_XATTR = yes;
+      EROFS_FS_POSIX_ACL = yes;
+      EROFS_FS_SECURITY = yes;
+      EROFS_FS_ZIP = yes;
+      EROFS_FS_ZIP_LZMA = yes;
+      EROFS_FS_ZIP_ZSTD = yes;
+      EROFS_FS_ZIP_DEFLATE = yes;
+      CRYPTO_LZ4 = yes;
+      BLK_DEV_LOOP = yes;
+
+      # Virtual IIO ALS bridge for Steam Game Mode native Adaptive Brightness
+      NABU_VIRTUAL_ALS = yes;
+
       IKCONFIG = yes;
       IKCONFIG_PROC = yes;
     };
